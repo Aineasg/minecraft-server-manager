@@ -12,11 +12,14 @@ use mcsm_core::util::{read_to_string_opt, write_atomic};
 use relm4::prelude::*;
 
 use crate::context::Context;
+use crate::ui::widgets::{world_header, world_list_group};
 
 const DIFFICULTIES: [&str; 4] = ["peaceful", "easy", "normal", "hard"];
 
 pub struct PropertiesPage {
     ctx: Context,
+    /// The world being edited; `None` shows the list of worlds.
+    selected: Option<String>,
     props: Option<Properties>,
     dirty: bool,
     status: String,
@@ -35,6 +38,8 @@ pub struct PropertiesPage {
 #[derive(Debug)]
 pub enum PropertiesInput {
     Reload,
+    Pick(String),
+    Back,
     Set(String, String),
     Save,
     SetHardcore(bool),
@@ -61,6 +66,8 @@ impl Component for PropertiesPage {
             },
 
             gtk::ActionBar {
+                #[watch]
+                set_visible: model.selected.is_some(),
                 pack_start = &gtk::Label {
                     add_css_class: "dim-label",
                     #[watch]
@@ -86,6 +93,7 @@ impl Component for PropertiesPage {
         let page = adw::PreferencesPage::new();
         let mut model = PropertiesPage {
             ctx,
+            selected: None,
             props: None,
             dirty: false,
             status: String::new(),
@@ -104,6 +112,14 @@ impl Component for PropertiesPage {
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             PropertiesInput::Reload => self.reload(&sender),
+            PropertiesInput::Pick(id) => {
+                self.selected = Some(id);
+                self.reload(&sender);
+            }
+            PropertiesInput::Back => {
+                self.selected = None;
+                self.reload(&sender);
+            }
             PropertiesInput::Set(key, value) => {
                 if let Some(props) = &mut self.props {
                     props.set(&key, &value);
@@ -113,7 +129,7 @@ impl Component for PropertiesPage {
             }
             PropertiesInput::Save => {
                 let Some(props) = &self.props else { return };
-                let path = self.ctx.paths.server_file("server.properties");
+                let path = self.paths().server_file("server.properties");
                 match write_atomic(&path, props.render().as_bytes()) {
                     Ok(()) => {
                         self.dirty = false;
@@ -142,6 +158,13 @@ impl Component for PropertiesPage {
 }
 
 impl PropertiesPage {
+    fn paths(&self) -> mcsm_core::Paths {
+        match self.selected.as_ref().and_then(|id| self.ctx.instance(id)) {
+            Some(inst) => self.ctx.paths_for(&inst),
+            None => self.ctx.paths(),
+        }
+    }
+
     fn reload(&mut self, sender: &ComponentSender<Self>) {
         for group in self.groups.drain(..) {
             self.page.remove(&group);
@@ -154,9 +177,36 @@ impl PropertiesPage {
         // Save would write stale content back over server.properties.
         self.props = None;
 
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|id| self.ctx.instance(id).is_none())
+        {
+            self.selected = None;
+        }
+        let Some(inst) = self.selected.as_ref().and_then(|id| self.ctx.instance(id)) else {
+            let s = sender.clone();
+            let list = world_list_group(
+                &self.ctx,
+                "Properties",
+                "Pick a world to edit its server.properties and world settings.",
+                move |id| s.input(PropertiesInput::Pick(id)),
+            );
+            self.page.add(&list);
+            self.groups.push(list);
+            self.status.clear();
+            return;
+        };
+        let s = sender.clone();
+        let header = world_header(&self.ctx, &inst, "properties", move || {
+            s.input(PropertiesInput::Back)
+        });
+        self.page.add(&header);
+        self.groups.push(header);
+
         // World settings from level.dat (hardcore etc.), if the world exists.
-        self.world_level = backup::level_name(&self.ctx.paths);
-        self.world = level_dat::read(&self.ctx.paths, &self.world_level)
+        self.world_level = backup::level_name(&self.paths());
+        self.world = level_dat::read(&self.paths(), &self.world_level)
             .ok()
             .flatten();
         if self.world.is_some() {
@@ -165,14 +215,17 @@ impl PropertiesPage {
             self.groups.push(group);
 
             // Learn whether the server is running (rows stay disabled until then).
+            // Only the active world can be running; any other is always free.
             let s = sender.clone();
+            let flagged = self.ctx.world_running(&inst.id);
+            let is_active = self.ctx.state.borrow().active_instance == inst.id;
             relm4::spawn(async move {
-                let active = scope_active().await;
-                s.input(PropertiesInput::WorldLocked(active));
+                let locked = flagged || (is_active && scope_active().await);
+                s.input(PropertiesInput::WorldLocked(locked));
             });
         }
 
-        let path = self.ctx.paths.server_file("server.properties");
+        let path = self.paths().server_file("server.properties");
         let text = match read_to_string_opt(&path) {
             Ok(Some(t)) => t,
             Ok(None) => {
@@ -214,7 +267,7 @@ impl PropertiesPage {
             return;
         };
         change(&mut settings);
-        match level_dat::write(&self.ctx.paths, &self.world_level, &settings) {
+        match level_dat::write(&self.paths(), &self.world_level, &settings) {
             Ok(()) => {
                 self.world = Some(settings);
                 self.status =

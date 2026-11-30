@@ -86,11 +86,31 @@ pub struct DashboardPage {
     backup_note: Option<String>,
     console: gtk::TextBuffer,
     console_view: gtk::TextView,
+    /// Between an accepted Start and the JVM launch (Java check, mod
+    /// updates). Counts as running for [`Context::running`].
+    launching: bool,
+    /// The current launch came from the Start button, not an auto-restart:
+    /// only those run the "update mods before start" step.
+    user_start: bool,
+    /// The world whose output the console holds.
+    shown_world: Option<String>,
+    /// Picks the world Start runs; disabled while a server runs.
+    world_row: adw::ComboRow,
+    /// Instance ids in `world_row` order.
+    world_ids: Vec<String>,
+    /// Blocked while the picker is refilled, so a refill is never a pick.
+    world_signal: Option<gtk::glib::SignalHandlerId>,
 }
 
 #[derive(Debug)]
 pub enum DashboardInput {
+    /// The world picker selected this row.
+    PickWorld(u32),
+    /// The Start button: a launch that may update mods first.
+    StartClicked,
     Start,
+    /// The "update mods before start" step finished; launch now.
+    ModsUpdated(Result<mcsm_core::ops::mods::AutoUpdateOutcome, String>),
     /// Result of the `java -version` pre-flight kicked off by [`Start`].
     JavaChecked(Result<String, String>),
     Stop,
@@ -123,6 +143,8 @@ pub enum DashboardInput {
 #[derive(Debug)]
 pub enum DashboardOutput {
     OpenSettings,
+    /// The world picker changed which world runs; every page should follow.
+    WorldChosen,
     /// A backup attempt finished. `Ok` carries a status line for the Backups
     /// page (and means its list should refresh); `Err` carries the reason it
     /// failed, so the page the user triggered it from can show it.
@@ -146,7 +168,8 @@ impl Component for DashboardPage {
     view! {
         adw::PreferencesPage {
             add = &adw::PreferencesGroup {
-                set_title: "Server",
+                #[watch]
+                set_title: &model.world_title(),
 
                 #[wrap(Some)]
                 set_header_suffix = &gtk::Box {
@@ -158,7 +181,7 @@ impl Component for DashboardPage {
                         add_css_class: "suggested-action",
                         #[watch]
                         set_sensitive: model.can_start(),
-                        connect_clicked => DashboardInput::Start,
+                        connect_clicked => DashboardInput::StartClicked,
                     },
                     gtk::Button {
                         #[watch]
@@ -175,6 +198,12 @@ impl Component for DashboardPage {
                         set_sensitive: model.control.is_some(),
                         connect_clicked => DashboardInput::Restart,
                     },
+                },
+
+                #[local_ref]
+                world_row -> adw::ComboRow {
+                    set_title: "World",
+                    set_subtitle: "Which world the Start button runs",
                 },
 
                 adw::ActionRow {
@@ -216,7 +245,7 @@ impl Component for DashboardPage {
                 #[wrap(Some)]
                 set_header_suffix = &gtk::Button {
                     set_label: "Clear",
-                    set_tooltip_text: Some("Clear the console view (the server's own log stays in data/server/logs)"),
+                    set_tooltip_text: Some("Clear the console view (the server's own log stays in this world's logs folder)"),
                     connect_clicked => DashboardInput::ClearConsole,
                 },
 
@@ -261,8 +290,9 @@ impl Component for DashboardPage {
     ) -> ComponentParts<Self> {
         let console = gtk::TextBuffer::new(None);
         let console_view = gtk::TextView::with_buffer(&console);
+        let ctx_active = ctx.state.borrow().active_instance.clone();
 
-        let model = DashboardPage {
+        let mut model = DashboardPage {
             ctx,
             status: Status::Stopped,
             hard_cap: None,
@@ -280,6 +310,12 @@ impl Component for DashboardPage {
             backup_note: None,
             console,
             console_view: console_view.clone(),
+            launching: false,
+            user_start: false,
+            shown_world: Some(ctx_active),
+            world_row: adw::ComboRow::new(),
+            world_ids: Vec::new(),
+            world_signal: None,
         };
 
         // Notice a server scope left behind by a previous (crashed) session or
@@ -293,12 +329,92 @@ impl Component for DashboardPage {
             });
         }
 
+        let world_row = model.world_row.clone();
+        let s = sender.clone();
+        model.world_signal =
+            Some(world_row.connect_selected_notify(move |r| {
+                s.input(DashboardInput::PickWorld(r.selected()))
+            }));
+        model.fill_worlds();
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
 
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+        self.handle(msg, &sender);
+        self.publish_running();
+    }
+
+    fn update_cmd(
+        &mut self,
+        event: Self::CommandOutput,
+        sender: ComponentSender<Self>,
+        _root: &Self::Root,
+    ) {
+        self.handle_event(event, &sender);
+        self.publish_running();
+    }
+}
+
+impl DashboardPage {
+    fn handle(&mut self, msg: DashboardInput, sender: &ComponentSender<Self>) {
+        let sender = sender.clone();
         match msg {
+            DashboardInput::PickWorld(i) => {
+                let Some(id) = self.world_ids.get(i as usize).cloned() else {
+                    return;
+                };
+                if id == self.ctx.state.borrow().active_instance {
+                    return;
+                }
+                if self.is_active() || self.launching {
+                    self.fill_worlds();
+                    return;
+                }
+                self.ctx.state.borrow_mut().active_instance = id;
+                let _ = self.ctx.save_state();
+                let _ = sender.output(DashboardOutput::WorldChosen);
+            }
+            DashboardInput::StartClicked => {
+                if self.control.is_some() || self.orphan || self.launching {
+                    return;
+                }
+                self.user_start = true;
+                self.handle(DashboardInput::Start, &sender);
+            }
+            DashboardInput::ModsUpdated(result) => {
+                if self.control.is_some() || self.orphan {
+                    return;
+                }
+                match result {
+                    Ok(outcome) => {
+                        self.append(&format!(
+                            "[manager] Mods: {}\n",
+                            crate::ui::mods_page::describe_outcome(&outcome)
+                        ));
+                        for (name, from, to) in &outcome.report.updated {
+                            self.append(&format!("[manager]   {name}: {from} → {to}\n"));
+                        }
+                        if let Some(archive) = outcome.archive {
+                            self.append(&format!(
+                                "[manager] Previous mods saved as {}; roll back on the Mods page.\n",
+                                archive.file_name
+                            ));
+                            self.ctx
+                                .state
+                                .borrow_mut()
+                                .active_mut()
+                                .mod_updates
+                                .last_rollback = Some(archive.file_name);
+                            let _ = self.ctx.save_state();
+                        }
+                    }
+                    Err(e) => self.append(&format!(
+                        "[manager] Mod update skipped: {e}. Starting with the mods as they are.\n"
+                    )),
+                }
+                self.launch(&sender);
+            }
             DashboardInput::Start => {
                 if self.control.is_some() || self.orphan {
                     return;
@@ -315,6 +431,7 @@ impl Component for DashboardPage {
                     let _ = sender.output(DashboardOutput::OpenSettings);
                     return;
                 }
+                self.launching = true;
                 let java = self.ctx.state.borrow().java_command();
                 self.append("[manager] Checking Java…\n");
                 let sender = sender.clone();
@@ -332,10 +449,41 @@ impl Component for DashboardPage {
                 match result {
                     Ok(banner) => {
                         self.append(&format!("[manager] {banner}\n"));
-                        self.stopping = false;
-                        self.spawn_supervisor(self.ctx.server_config(), &sender);
+                        let (need, mc) = {
+                            let st = self.ctx.state.borrow();
+                            (st.active().java_min, st.active().minecraft_version.clone())
+                        };
+                        let have = mcsm_core::net::mojang::java_major(&banner);
+                        if let (Some(need), Some(have)) = (need, have) {
+                            if have < need {
+                                self.launching = false;
+                                self.user_start = false;
+                                self.append(&format!(
+                                    "[manager] Minecraft {} needs Java {need} or newer, but the configured Java is {have}. \
+                                     Install Java {need}+ and set its path in Settings.\n",
+                                    mc.unwrap_or_default()
+                                ));
+                                let _ = sender.output(DashboardOutput::OpenSettings);
+                                return;
+                            }
+                        }
+                        if std::mem::take(&mut self.user_start) {
+                            if let Some(job) = self.mods_update_job() {
+                                self.append(
+                                    "[manager] Checking for mod updates before starting…\n",
+                                );
+                                let s = sender.clone();
+                                relm4::spawn(async move {
+                                    s.input(DashboardInput::ModsUpdated(job.await));
+                                });
+                                return;
+                            }
+                        }
+                        self.launch(&sender);
                     }
                     Err(e) => {
+                        self.launching = false;
+                        self.user_start = false;
                         self.append(&format!(
                             "[manager] Java check failed: {e}\n\
                              [manager] Set a working Java path in Settings (Java 21+).\n"
@@ -376,8 +524,22 @@ impl Component for DashboardPage {
                 self.scroll_console();
             }
             DashboardInput::Reload => {
-                // Nothing cached that needs refreshing while stopped; the next
-                // Start picks up new settings automatically.
+                self.fill_worlds();
+                // The next Start reads settings fresh. A different world gets
+                // a clean console: the old lines belong to the other server.
+                let active = self.ctx.state.borrow().active_instance.clone();
+                if self.shown_world.as_ref() != Some(&active) && !self.is_active() {
+                    if self.shown_world.is_some() {
+                        self.console.set_text("");
+                        self.hard_cap = None;
+                        self.mem_max_mib = 0;
+                        self.mem_peak_mib = 0;
+                        self.status = Status::Stopped;
+                        let name = self.ctx.state.borrow().active().name.clone();
+                        self.append(&format!("[manager] Now managing “{name}”.\n"));
+                    }
+                    self.shown_world = Some(active);
+                }
             }
             DashboardInput::OrphanDetected => {
                 self.orphan = true;
@@ -421,7 +583,7 @@ impl Component for DashboardPage {
                         // Mods next: archived only if the folder changed. The
                         // in-flight flag stays up until this finishes so the
                         // two archivers never overlap.
-                        let paths = self.ctx.paths.clone();
+                        let paths = self.ctx.paths().clone();
                         let backup_dir = self.ctx.resolve_backup_dir().path;
                         let fingerprint = CloudPaths::new(&paths).fingerprint;
                         let s = sender.clone();
@@ -486,12 +648,7 @@ impl Component for DashboardPage {
         }
     }
 
-    fn update_cmd(
-        &mut self,
-        event: Self::CommandOutput,
-        sender: ComponentSender<Self>,
-        _root: &Self::Root,
-    ) {
+    fn handle_event(&mut self, event: ServerEvent, sender: &ComponentSender<Self>) {
         match event {
             ServerEvent::Launched { hard_cap } => {
                 self.hard_cap = Some(hard_cap);
@@ -506,6 +663,7 @@ impl Component for DashboardPage {
             }
             ServerEvent::LaunchFailed(why) => {
                 self.control = None;
+                self.launching = false;
                 self.status = Status::Crashed;
                 self.stopping = false;
                 self.pending_restart = false;
@@ -564,7 +722,7 @@ impl Component for DashboardPage {
                              different Minecraft version than this server ({mc}) or need a \
                              dependency that is missing — see the list above. Fix them on the \
                              Mods page (remove, or update to a {mc} build), or switch the \
-                             Minecraft version in Settings. Not restarting: it would fail the \
+                             Minecraft version on the Worlds page. Not restarting: it would fail the \
                              same way.\n"
                         )
                     } else {
@@ -603,12 +761,86 @@ impl Component for DashboardPage {
 }
 
 impl DashboardPage {
+    fn launch(&mut self, sender: &ComponentSender<Self>) {
+        self.launching = false;
+        self.stopping = false;
+        self.spawn_supervisor(self.ctx.server_config(), sender);
+    }
+
+    /// The "update mods before start" work for the active world, or `None`
+    /// when its policy does not ask for it.
+    fn mods_update_job(
+        &self,
+    ) -> Option<
+        impl std::future::Future<Output = Result<mcsm_core::ops::mods::AutoUpdateOutcome, String>>,
+    > {
+        let policy = self.ctx.state.borrow().active().mod_updates.clone();
+        if policy.mode != mcsm_core::instance::AutoUpdate::BeforeStart {
+            return None;
+        }
+        let (mc, _) = self.ctx.installed_versions()?;
+        let http = self.ctx.http.clone();
+        let modrinth = self.ctx.modrinth.clone();
+        let paths = self.ctx.paths();
+        let backup_dir = self.ctx.resolve_backup_dir().path;
+        Some(async move {
+            mcsm_core::ops::mods::check_and_update(
+                &http,
+                &modrinth,
+                &paths,
+                &backup_dir,
+                &mc,
+                crate::context::MODRINTH_LOADER,
+                &policy,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    fn publish_running(&self) {
+        let busy = self.control.is_some() || self.orphan || self.launching;
+        self.ctx.running.set(busy);
+        self.world_row
+            .set_sensitive(!busy && self.world_ids.len() > 1);
+    }
+
+    /// Rebuild the world picker from the instance list.
+    fn fill_worlds(&mut self) {
+        let st = self.ctx.state.borrow();
+        self.world_ids = st.instances.iter().map(|i| i.id.clone()).collect();
+        let names: Vec<String> = st.instances.iter().map(|i| i.name.clone()).collect();
+        let active = st
+            .instances
+            .iter()
+            .position(|i| i.id == st.active_instance)
+            .unwrap_or(0);
+        drop(st);
+        if let Some(id) = &self.world_signal {
+            self.world_row.block_signal(id);
+        }
+        self.world_row
+            .set_model(Some(&crate::ui::versions::string_list(&names)));
+        self.world_row.set_selected(active as u32);
+        if let Some(id) = &self.world_signal {
+            self.world_row.unblock_signal(id);
+        }
+    }
+
+    fn world_title(&self) -> String {
+        format!("Server — {}", self.ctx.state.borrow().active().name)
+    }
+
     fn can_start(&self) -> bool {
         let state = self.ctx.state.borrow();
         // An infeasible ceiling clamps the heap to zero, and `-Xmx0M` fails at
         // launch with a raw JVM error. Refuse here instead — Settings already
         // explains that the ceiling is too low.
-        self.control.is_none() && !self.orphan && state.ready_to_launch() && state.budget().feasible
+        self.control.is_none()
+            && !self.orphan
+            && !self.launching
+            && state.ready_to_launch()
+            && state.budget().feasible
     }
 
     fn is_active(&self) -> bool {
@@ -719,7 +951,7 @@ impl DashboardPage {
         }
         self.backup_in_flight = true;
 
-        let level = backup::level_name(&self.ctx.paths);
+        let level = backup::level_name(&self.ctx.paths());
         // Use the folder that is actually writable now — the configured one may
         // point at a drive that is not mounted, or a path from another machine.
         let resolved = self.ctx.resolve_backup_dir();
@@ -765,7 +997,7 @@ impl DashboardPage {
                 sender.input(DashboardInput::BackupFinished { auto, result });
             });
         } else {
-            let paths = self.ctx.paths.clone();
+            let paths = self.ctx.paths().clone();
             let sender = sender.clone();
             relm4::spawn(async move {
                 let result = backup::create(&paths, &backup_dir, &level, auto)
@@ -779,7 +1011,7 @@ impl DashboardPage {
     fn spawn_supervisor(&mut self, config: ServerConfig, sender: &ComponentSender<Self>) {
         let (control_tx, mut control_rx) = mpsc::channel::<Control>(32);
         self.control = Some(control_tx);
-        let paths = self.ctx.paths.clone();
+        let paths = self.ctx.paths().clone();
 
         sender.command(move |out, shutdown| {
             shutdown

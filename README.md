@@ -68,10 +68,25 @@ Just want to try it without installing anything? `cargo run --release -p mcsm-gu
 - **Dashboard** — start/stop/restart, a live console you can type commands into,
   a real-time memory meter for the whole process tree, and auto-restart (which
   stays out of the way after an out-of-memory kill).
+- **Worlds** — keep several worlds side by side (say *Wizards*, a plain
+  survival and a hardcore run), each with its own mods, configs, player lists
+  and backups, and its **own Minecraft version** — 26.3 for one, 1.18.2 for
+  another. Create one empty or as a copy of another (mods, settings, and
+  optionally the map itself), pick game mode, hardcore, difficulty, seed and
+  version. Changing a world's version later shows first what happens to each
+  mod, backs everything up, moves every mod to its build for the new version
+  and turns off the ones that have none; going to an older version starts a
+  fresh map and keeps the old one. The Dashboard picks which world Start runs.
+  No more deleting a world to try a different modpack.
+- **Every per-world page** (Mods, Properties, Player access, Backups, Cloud)
+  opens on the list of worlds; click one to manage just that world.
 - **Mods** — search Modrinth for server-side Fabric mods that match your version,
   install them with their dependencies pulled in automatically, enable/disable
-  without deleting, and check the whole folder for updates at once. Jars you
-  dropped in by hand are recognised too.
+  without deleting, and remove with undo. Updates can be checked when the page
+  opens or applied automatically before every start; stable releases only by
+  default, never a downgrade, never a client-only build. `mods/` is archived
+  before every batch of updates, so one click rolls it back, and any mod can be
+  pinned to its current version. Jars you dropped in by hand are recognised too.
 - **Properties** — a proper form for `server.properties` that keeps your comments
   and ordering, a raw section for anything exotic, and a **World (level.dat)**
   group that flips **hardcore**, difficulty, and difficulty-lock on a world
@@ -88,10 +103,10 @@ Just want to try it without installing anything? `cargo run --release -p mcsm-gu
   mid-way, and upload on a schedule of its own instead of after every backup. The app only ever
   touches one `Minecraft Server Manager` folder on MEGA and never stores your
   password, just a session you can revoke from MEGA's settings.
-- **Files** — a plain-text editor for anything under the data folder.
-- **Settings** — install a Minecraft + Fabric version (no separate
-  Fabric-installer step), set the memory budget and GC flags, point at your Java,
-  accept the EULA, choose the backup folder.
+- **Settings** — what every world shares: the memory budget and GC flags, your
+  Java, the EULA, the backup folder. The Dashboard refuses to start a world
+  whose Minecraft version needs a newer Java than the one configured, and says
+  which.
 
 ## 🆕 What's new
 
@@ -138,7 +153,7 @@ Just want to try it without installing anything? `cargo run --release -p mcsm-gu
 <td><img src="docs/screenshots/backups.png" alt="Backups page"><br><sub><b>Backups</b> — scheduled snapshots with retention, one-click restore</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/settings.png" alt="Settings page"><br><sub><b>Settings</b> — version install, the memory ceiling, GC flags</sub></td>
+<td><img src="docs/screenshots/settings.png" alt="Settings page"><br><sub><b>Settings</b> — the memory ceiling, GC flags, Java, EULA</sub></td>
 <td><img src="docs/screenshots/settings-about.png" alt="Settings, continued"><br><sub><b>Settings</b> — Java path, EULA, backup folder, licence</sub></td>
 </tr>
 </table>
@@ -167,7 +182,7 @@ takes a world with it. Change that in **Settings → Backups**.
 
 ### First run
 
-1. **Settings** → pick a Minecraft version and Fabric loader → **Install**.
+1. **Worlds** → open "Main world" → pick a Minecraft version → **Check** → **Install**.
 2. **Settings** → accept the Minecraft EULA.
 3. Set the memory ceiling if 9 GiB isn't right for your machine.
 4. **Dashboard** → **Start**.

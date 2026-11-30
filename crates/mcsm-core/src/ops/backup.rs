@@ -28,7 +28,7 @@ pub struct BackupEntry {
 }
 
 /// The level directories that exist for `level_name`, relative to the server dir.
-fn world_dirs(server_dir: &Path, level_name: &str) -> Vec<String> {
+pub(crate) fn world_dirs(server_dir: &Path, level_name: &str) -> Vec<String> {
     world_dir_names(level_name)
         .into_iter()
         .filter(|name| server_dir.join(name).is_dir())
@@ -210,6 +210,22 @@ pub async fn create_mods(paths: &Paths, backup_dir: &Path, auto: bool) -> Result
         MANUAL_MODS_PREFIX
     };
     create_archive(&paths.server, &["mods".to_string()], backup_dir, prefix).await
+}
+
+/// Archive a *stopped* world: its map (if generated) and its `mods/` (if
+/// any), as manual backups into `backup_dir`. Errors when there is nothing to
+/// back up, so a caller never reports an empty success.
+pub async fn create_all(paths: &Paths, backup_dir: &Path) -> Result<Vec<BackupEntry>> {
+    let mut made = Vec::new();
+    let level = level_name(paths);
+    if !world_dirs(&paths.server, &level).is_empty() {
+        made.push(create(paths, backup_dir, &level, false).await?);
+    }
+    let has_mods = std::fs::read_dir(&paths.mods).is_ok_and(|mut d| d.next().is_some());
+    if has_mods {
+        made.push(create_mods(paths, backup_dir, false).await?);
+    }
+    Ok(made)
 }
 
 /// A content fingerprint of `mods_dir`: SHA-256 over the sorted list of
@@ -398,7 +414,7 @@ fn top_level_names(listing: &str) -> Result<Vec<String>> {
 /// is a guard layered on top of the scope check, and a world that simply has no
 /// `session.lock` yet must still be restorable.
 #[cfg(unix)]
-fn world_session_in_use(server_dir: &Path, level_name: &str) -> bool {
+pub(crate) fn world_session_in_use(server_dir: &Path, level_name: &str) -> bool {
     use rustix::fs::{flock, FlockOperation};
 
     for name in world_dirs(server_dir, level_name) {
@@ -426,7 +442,7 @@ fn world_session_in_use(server_dir: &Path, level_name: &str) -> bool {
 }
 
 #[cfg(not(unix))]
-fn world_session_in_use(_server_dir: &Path, _level_name: &str) -> bool {
+pub(crate) fn world_session_in_use(_server_dir: &Path, _level_name: &str) -> bool {
     false
 }
 

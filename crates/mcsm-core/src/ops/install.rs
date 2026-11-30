@@ -34,12 +34,14 @@ pub enum InstallProgress {
 }
 
 /// Run the full install. Idempotent: cached jars that already verify are reused.
+/// Returns the minimum Java major version Mojang lists for this Minecraft
+/// version, when it lists one.
 pub async fn install(
     http: &Http,
     paths: &Paths,
     plan: &InstallPlan,
     mut progress: impl FnMut(InstallProgress),
-) -> Result<()> {
+) -> Result<Option<u32>> {
     // The three versions come from remote metadata (or a hand-edited
     // state.toml) and are spliced into cache file names below.
     for version in [
@@ -61,7 +63,8 @@ pub async fn install(
         plan.minecraft_version
     )));
     let manifest = mojang::version_manifest(http).await?;
-    let server_dl = mojang::server_download(http, &manifest, &plan.minecraft_version).await?;
+    let (server_dl, java_min) =
+        mojang::server_info(http, &manifest, &plan.minecraft_version).await?;
 
     let vanilla_cache = paths
         .cache
@@ -114,7 +117,7 @@ pub async fn install(
     );
     write_atomic(&paths.server_file("eula.txt"), eula_body.as_bytes())?;
 
-    Ok(())
+    Ok(java_min)
 }
 
 /// Download `url` to `dest` unless a valid copy is already cached.

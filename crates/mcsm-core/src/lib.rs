@@ -17,6 +17,7 @@
 pub mod access;
 pub mod error;
 pub mod hash;
+pub mod instance;
 pub mod memory;
 pub mod modmeta;
 pub mod net;
@@ -28,5 +29,6 @@ pub mod state;
 pub mod util;
 
 pub use error::{Error, Result};
+pub use instance::Instance;
 pub use paths::Paths;
 pub use state::AppState;

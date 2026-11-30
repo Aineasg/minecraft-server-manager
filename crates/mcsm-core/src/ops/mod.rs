@@ -4,6 +4,8 @@
 pub mod backup;
 pub mod cloud;
 pub mod install;
+pub mod instance;
 pub mod level_dat;
 pub mod mods;
 pub mod server;
+pub mod version;

@@ -5,12 +5,13 @@
 //! ignores it, but it stays put so it can be re-enabled without downloading
 //! again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
 use crate::error::{Error, Result};
 use crate::hash::sha512_hex;
+use crate::instance::ModUpdatePolicy;
 use crate::modmeta::{self, ModMeta};
 use crate::net::modrinth::{self, Modrinth, Resolution, Version};
 use crate::net::Http;
@@ -144,6 +145,65 @@ pub fn set_enabled(target: &InstalledMod, enabled: bool) -> Result<PathBuf> {
     Ok(new_path)
 }
 
+/// Folder in the server directory that removed jars are moved to, so a
+/// removal can be undone. Fabric only loads jars directly in `mods/`.
+pub const REMOVED_DIR: &str = "removed-mods";
+/// Removed jars kept for undo; older ones are deleted.
+const REMOVED_KEEP: usize = 20;
+
+/// Move a mod out of `mods/` into [`REMOVED_DIR`]. Returns where it went.
+pub fn remove_to_trash(paths: &Paths, target: &InstalledMod) -> Result<PathBuf> {
+    let trash = paths.server.join(REMOVED_DIR);
+    std::fs::create_dir_all(&trash).map_err(|e| Error::io(&trash, e))?;
+    let name = target
+        .path
+        .file_name()
+        .ok_or_else(|| Error::msg("a mod path without a file name"))?;
+    let dest = trash.join(name);
+    std::fs::rename(&target.path, &dest).map_err(|e| Error::io(&dest, e))?;
+    // Bump the mtime so pruning keeps the most recently removed jars.
+    let _ = std::fs::File::options()
+        .append(true)
+        .open(&dest)
+        .and_then(|f| f.set_modified(SystemTime::now()));
+    prune_trash(&trash, REMOVED_KEEP);
+    Ok(dest)
+}
+
+/// Put a jar moved by [`remove_to_trash`] back into `mods/`.
+pub fn restore_from_trash(paths: &Paths, trashed: &std::path::Path) -> Result<PathBuf> {
+    let trash = paths.server.join(REMOVED_DIR);
+    if trashed.parent() != Some(trash.as_path()) {
+        return Err(Error::msg("that file is not in the removed-mods folder"));
+    }
+    let name = trashed
+        .file_name()
+        .ok_or_else(|| Error::msg("a path without a file name"))?;
+    let dest = paths.mods.join(name);
+    if dest.exists() {
+        return Err(Error::msg(format!(
+            "{} is already back in mods/",
+            dest.display()
+        )));
+    }
+    std::fs::rename(trashed, &dest).map_err(|e| Error::io(&dest, e))?;
+    Ok(dest)
+}
+
+fn prune_trash(dir: &std::path::Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    for (_, path) in files.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Permanently delete a mod jar.
 pub fn remove(target: &InstalledMod) -> Result<()> {
     std::fs::remove_file(&target.path).map_err(|e| Error::io(&target.path, e))
@@ -271,6 +331,13 @@ pub async fn update(
     if should_remove_old(installed.as_deref(), &old.path) {
         remove(old)?;
     }
+    // A disabled mod stays disabled: the new jar lands as `foo.jar`, so give
+    // it the suffix the old one had.
+    if let (false, Some(new_path)) = (old.enabled, installed) {
+        let mut disabled = new_path.clone().into_os_string();
+        disabled.push(DISABLED_SUFFIX);
+        std::fs::rename(&new_path, &disabled).map_err(|e| Error::io(&new_path, e))?;
+    }
     Ok(())
 }
 
@@ -316,30 +383,208 @@ pub async fn install_project(
                 "`{project_id}` has no build for Minecraft {mc} / {loader}"
             ))
         })?;
-    let resolution = modrinth::resolve(modrinth, root, mc, loader).await?;
+    let mut resolution = modrinth::resolve(modrinth, root, mc, loader).await?;
+    let installed = scan(paths)?;
+    let present = installed_projects(modrinth, &installed).await?;
+    let deps = missing_dependencies(&resolution, &present);
+    resolution.to_install.truncate(1);
+    resolution.to_install.extend(deps);
     apply_resolution(http, paths, &resolution).await?;
     Ok(resolution)
 }
 
-/// For every installed jar Modrinth recognises, the newest compatible version
-/// when it differs from what is installed. Keyed by the installed jar's SHA-512.
+/// For every installed jar Modrinth recognises, the newest version allowed by
+/// `policy` when it differs from what is installed. Keyed by the installed
+/// jar's SHA-512.
 pub async fn check_updates(
     modrinth: &Modrinth,
     installed: &[InstalledMod],
     mc: &str,
     loader: &str,
+    policy: &ModUpdatePolicy,
 ) -> Result<HashMap<String, Version>> {
     let hashes: Vec<String> = installed.iter().map(|m| m.sha512.clone()).collect();
-    let mut latest = modrinth.check_updates(&hashes, mc, loader).await?;
-    // Drop entries that resolve to the file we already have.
-    let have: std::collections::HashSet<&str> =
-        installed.iter().map(|m| m.sha512.as_str()).collect();
-    latest.retain(|_, v| {
-        v.primary_file()
-            .map(|f| !have.contains(f.hashes.sha512.as_str()))
-            .unwrap_or(false)
+    let latest = modrinth
+        .check_updates(&hashes, mc, loader, policy.channel.version_types())
+        .await?;
+    let current = modrinth.versions_by_hash(&hashes).await?;
+    Ok(filter_updates(latest, &current, installed, policy))
+}
+
+/// Drop offers that would do harm or nothing: the file already installed, a
+/// build not newer than the installed one, a client-only build (it crashes a
+/// dedicated server), a pinned project.
+///
+/// "Not newer" matters because the update endpoint answers "newest build in
+/// the allowed channels", not "newer than yours": with a beta installed and
+/// the channel set to releases, the newest release is older, and taking it
+/// would downgrade the mod. `current` is the installed jar's own Modrinth
+/// version, keyed by SHA-512; jars Modrinth does not know are never offered.
+#[must_use]
+pub fn filter_updates(
+    mut latest: HashMap<String, Version>,
+    current: &HashMap<String, Version>,
+    installed: &[InstalledMod],
+    policy: &ModUpdatePolicy,
+) -> HashMap<String, Version> {
+    let have: HashSet<&str> = installed.iter().map(|m| m.sha512.as_str()).collect();
+    latest.retain(|sha, v| {
+        let new_file = v
+            .primary_file()
+            .is_some_and(|f| !have.contains(f.hashes.sha512.as_str()));
+        let newer = current
+            .get(sha)
+            .is_some_and(|cur| v.date_published > cur.date_published);
+        new_file && newer && !v.client_only() && !policy.pinned.contains(&v.project_id)
     });
-    Ok(latest)
+    latest
+}
+
+/// What [`update_all`] did, for the console and the Mods page.
+#[derive(Debug, Default, Clone)]
+pub struct UpdateReport {
+    /// `(mod, old version label, new version number)`.
+    pub updated: Vec<(String, String, String)>,
+    /// Required dependencies the new versions brought in.
+    pub added: Vec<String>,
+    /// `(mod, reason)` — one failure never stops the rest.
+    pub failed: Vec<(String, String)>,
+}
+
+impl UpdateReport {
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut s = format!("Updated {} mod(s)", self.updated.len());
+        if !self.added.is_empty() {
+            s.push_str(&format!(", added {} dependency(ies)", self.added.len()));
+        }
+        if !self.failed.is_empty() {
+            s.push_str(&format!(", {} failed", self.failed.len()));
+        }
+        s.push('.');
+        s
+    }
+}
+
+/// Modrinth project id of every installed jar Modrinth recognises.
+pub async fn installed_projects(
+    modrinth: &Modrinth,
+    installed: &[InstalledMod],
+) -> Result<HashSet<String>> {
+    let hashes: Vec<String> = installed.iter().map(|m| m.sha512.clone()).collect();
+    Ok(modrinth
+        .versions_by_hash(&hashes)
+        .await?
+        .into_values()
+        .map(|v| v.project_id)
+        .filter(|p| !p.is_empty())
+        .collect())
+}
+
+/// The dependencies in `resolution` that still need installing: everything
+/// after the root whose project is not already present. Without this an
+/// update or install would drop a second copy of e.g. Fabric API next to the
+/// one already there, and Fabric refuses to start with duplicate mod ids.
+#[must_use]
+pub fn missing_dependencies(resolution: &Resolution, present: &HashSet<String>) -> Vec<Version> {
+    resolution
+        .to_install
+        .iter()
+        .skip(1)
+        .filter(|v| v.project_id.is_empty() || !present.contains(&v.project_id))
+        .cloned()
+        .collect()
+}
+
+/// Apply every offer in `updates` (keyed by installed SHA-512), installing
+/// any new required dependencies. Disabled mods are left alone. Carries on
+/// past failures and reports them.
+pub async fn update_all(
+    http: &Http,
+    modrinth: &Modrinth,
+    paths: &Paths,
+    installed: &[InstalledMod],
+    updates: &HashMap<String, Version>,
+    mc: &str,
+    loader: &str,
+) -> UpdateReport {
+    let mut report = UpdateReport::default();
+    let mut present = installed_projects(modrinth, installed)
+        .await
+        .unwrap_or_default();
+    for old in installed.iter().filter(|m| m.enabled) {
+        let Some(new_version) = updates.get(&old.sha512) else {
+            continue;
+        };
+        let name = old.display_name().to_string();
+        if let Err(e) = update(http, paths, old, new_version).await {
+            report.failed.push((name, e.to_string()));
+            continue;
+        }
+        report.updated.push((
+            name.clone(),
+            old.version_label().unwrap_or("?").to_string(),
+            new_version.version_number.clone(),
+        ));
+        present.insert(new_version.project_id.clone());
+
+        match modrinth::resolve(modrinth, new_version.clone(), mc, loader).await {
+            Ok(resolution) => {
+                for dep in missing_dependencies(&resolution, &present) {
+                    match install_version(http, paths, &dep).await {
+                        Ok(_) => {
+                            present.insert(dep.project_id.clone());
+                            report.added.push(dep.name.clone());
+                        }
+                        Err(e) => report.failed.push((dep.name.clone(), e.to_string())),
+                    }
+                }
+            }
+            Err(e) => report
+                .failed
+                .push((format!("{name} (dependencies)"), e.to_string())),
+        }
+    }
+    report
+}
+
+/// Result of [`check_and_update`].
+#[derive(Debug, Default, Clone)]
+pub struct AutoUpdateOutcome {
+    /// The `mods/` archive taken before anything changed; `None` when there
+    /// was nothing to update.
+    pub archive: Option<crate::ops::backup::BackupEntry>,
+    pub report: UpdateReport,
+}
+
+/// The whole "update my mods" action: scan, ask Modrinth, and if anything is
+/// offered, archive `mods/` into `backup_dir` first, then apply. The archive is
+/// what makes it safe to run unattended — one click restores the old jars.
+/// Call only while the server is stopped.
+pub async fn check_and_update(
+    http: &Http,
+    modrinth: &Modrinth,
+    paths: &Paths,
+    backup_dir: &std::path::Path,
+    mc: &str,
+    loader: &str,
+    policy: &ModUpdatePolicy,
+) -> Result<AutoUpdateOutcome> {
+    let installed = scan(paths)?;
+    let offers = check_updates(modrinth, &installed, mc, loader, policy).await?;
+    let wanted = installed
+        .iter()
+        .filter(|m| m.enabled && offers.contains_key(&m.sha512))
+        .count();
+    if wanted == 0 {
+        return Ok(AutoUpdateOutcome::default());
+    }
+    let archive = crate::ops::backup::create_mods(paths, backup_dir, false).await?;
+    let report = update_all(http, modrinth, paths, &installed, &offers, mc, loader).await;
+    Ok(AutoUpdateOutcome {
+        archive: Some(archive),
+        report,
+    })
 }
 
 #[cfg(test)]
@@ -575,5 +820,166 @@ mod tests {
                 "`{hostile}` should be rejected"
             );
         }
+    }
+
+    fn offer(project: &str, file: &str, sha: &str) -> Version {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("{project}-v2"),
+            "project_id": project,
+            "name": format!("{project} 2"),
+            "version_number": "2.0.0",
+            "version_type": "release",
+            "date_published": "2026-01-01T00:00:00Z",
+            "files": [{
+                "hashes": {"sha1": "", "sha512": sha},
+                "url": format!("https://cdn.invalid/{file}"),
+                "filename": file,
+                "primary": true,
+                "size": 1
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn installed(sha: &str) -> InstalledMod {
+        InstalledMod {
+            path: PathBuf::from(format!("/m/{sha}.jar")),
+            jar_name: format!("{sha}.jar"),
+            enabled: true,
+            meta: None,
+            sha512: sha.into(),
+        }
+    }
+
+    #[test]
+    fn filter_drops_same_file_client_only_and_pinned() {
+        let have = vec![
+            installed("a"),
+            installed("b"),
+            installed("c"),
+            installed("d"),
+        ];
+        let mut latest = HashMap::new();
+        latest.insert("a".to_string(), offer("pa", "a2.jar", "a2"));
+        latest.insert("b".to_string(), offer("pb", "b.jar", "b")); // same file
+        let mut client = offer("pc", "c2.jar", "c2");
+        client.environment = Some("client_only".into());
+        latest.insert("c".to_string(), client);
+        latest.insert("d".to_string(), offer("pd", "d2.jar", "d2"));
+        let policy = ModUpdatePolicy {
+            pinned: vec!["pd".into()],
+            ..ModUpdatePolicy::default()
+        };
+        let current = dated(&["a", "b", "c", "d"], "2025-01-01T00:00:00Z");
+        let kept = filter_updates(latest, &current, &have, &policy);
+        let mut keys: Vec<&String> = kept.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["a"]);
+    }
+
+    fn dated(shas: &[&str], when: &str) -> HashMap<String, Version> {
+        shas.iter()
+            .map(|sha| {
+                let mut v = offer("installed", &format!("{sha}.jar"), sha);
+                v.date_published = when.into();
+                ((*sha).to_string(), v)
+            })
+            .collect()
+    }
+
+    /// Real case: Fabric API 0.167.0 (beta) installed, channel = releases,
+    /// Modrinth offers 0.166.2 (the newest release, published earlier).
+    #[test]
+    fn an_older_release_is_never_offered_over_a_newer_beta() {
+        let have = vec![installed("beta"), installed("unknown")];
+        let mut older = offer("fabric-api", "fabric-api-0.166.2.jar", "rel");
+        older.date_published = "2026-11-01T00:00:00Z".into();
+        let mut newer = offer("fabric-api", "fabric-api-0.168.0.jar", "rel2");
+        newer.date_published = "2026-11-20T00:00:00Z".into();
+        let current = dated(&["beta"], "2026-11-10T00:00:00Z");
+        let policy = ModUpdatePolicy::default();
+
+        let mut latest = HashMap::new();
+        latest.insert("beta".to_string(), older);
+        latest.insert("unknown".to_string(), newer.clone());
+        assert!(filter_updates(latest, &current, &have, &policy).is_empty());
+
+        let mut latest = HashMap::new();
+        latest.insert("beta".to_string(), newer);
+        assert_eq!(filter_updates(latest, &current, &have, &policy).len(), 1);
+    }
+
+    #[test]
+    fn missing_dependencies_skips_the_root_and_present_projects() {
+        let resolution = Resolution {
+            to_install: vec![
+                offer("root", "r.jar", "r"),
+                offer("fabric-api", "fapi.jar", "f"),
+                offer("cloth", "cloth.jar", "c"),
+            ],
+            ..Resolution::default()
+        };
+        let present: HashSet<String> = ["fabric-api".to_string()].into();
+        let missing = missing_dependencies(&resolution, &present);
+        let ids: Vec<&str> = missing.iter().map(|v| v.project_id.as_str()).collect();
+        assert_eq!(ids, ["cloth"]);
+    }
+
+    #[tokio::test]
+    async fn updating_a_disabled_mod_keeps_it_disabled() {
+        let paths = temp_paths();
+        write_jar(&paths.mods, "spell-1.0.jar.disabled", "spell");
+        let old = scan(&paths).unwrap().pop().unwrap();
+        assert!(!old.enabled);
+
+        // Seed the download cache so no network is touched.
+        let body = b"spell 2.0 jar";
+        let tmp = paths.cache.join("seed");
+        std::fs::write(&tmp, body).unwrap();
+        let sha = sha512_hex(&tmp).unwrap();
+        std::fs::rename(
+            &tmp,
+            paths.cache.join(format!("{}-spell-2.0.jar", &sha[..16])),
+        )
+        .unwrap();
+
+        let http = Http::new().unwrap();
+        update(&http, &paths, &old, &offer("spell", "spell-2.0.jar", &sha))
+            .await
+            .unwrap();
+        assert!(paths.mods.join("spell-2.0.jar.disabled").is_file());
+        assert!(!paths.mods.join("spell-2.0.jar").exists());
+        assert!(!paths.mods.join("spell-1.0.jar.disabled").exists());
+
+        std::fs::remove_dir_all(&paths.root).ok();
+    }
+
+    #[test]
+    fn removed_mods_can_be_put_back() {
+        let paths = temp_paths();
+        write_jar(&paths.mods, "lava.jar", "lava");
+        let lava = scan(&paths).unwrap().pop().unwrap();
+        let trashed = remove_to_trash(&paths, &lava).unwrap();
+        assert!(scan(&paths).unwrap().is_empty(), "gone from mods/");
+        assert!(trashed.is_file());
+        restore_from_trash(&paths, &trashed).unwrap();
+        assert_eq!(scan(&paths).unwrap().len(), 1);
+        assert!(
+            restore_from_trash(&paths, &paths.mods.join("lava.jar")).is_err(),
+            "only from the trash"
+        );
+
+        for n in 0..(REMOVED_KEEP + 3) {
+            write_jar(&paths.mods, &format!("m{n}.jar"), &format!("m{n}"));
+        }
+        for m in scan(&paths).unwrap() {
+            remove_to_trash(&paths, &m).unwrap();
+        }
+        let kept = std::fs::read_dir(paths.server.join(REMOVED_DIR))
+            .unwrap()
+            .count();
+        assert_eq!(kept, REMOVED_KEEP);
+
+        std::fs::remove_dir_all(&paths.root).ok();
     }
 }

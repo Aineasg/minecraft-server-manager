@@ -81,6 +81,49 @@ reqwest is pinned to `native-tls` (system OpenSSL) rather than the default
 rustls + aws-lc-rs stack, so the build needs only a C compiler + `libssl` — no
 `cmake`/`clang` — which keeps the dependency list short on every distro.
 
+## Instances (`mcsm_core::instance`, `mcsm_core::ops::instance`)
+
+Each world is an `Instance` in `state.toml` (`[[instances]]`, plus
+`active_instance`): an id, a display name, a server directory, its own
+Minecraft/Fabric versions and a mod-update policy. The first instance is the
+original layout, `<data>/server`, and keeps the top level of the backup folder
+and of the MEGA folder, so archives made before instances existed stay valid.
+Every other instance lives in `<data>/instances/<id>/` and gets an `<id>`
+subfolder in both places — two worlds both named `world` can then never restore
+over, prune, or upload into each other. `Paths::for_instance` is the one place
+those paths are built; the GUI's `Context::paths()` re-resolves them from the
+active instance on every call. Schema 1 files are migrated in place (versions
+move into the original instance) after a copy is saved as
+`state.toml.schema-1.bak`. Ids are validated on load, so a hand-edited entry
+cannot point outside the manager's folder.
+
+Every per-world page (Mods, Properties, Player access, Backups, Cloud) keeps
+its own selected world and builds paths with `Context::paths_for`; only the
+Dashboard and the automatic backup/upload timers act on the active world, the
+one Start runs. "Running" is per world (`Context::world_running`): only the
+active world can be, so console commands are routed to the server only for
+it, and every other world can be edited, backed up or restored freely.
+
+**Version change** (`ops::version`). Each world has its own versions and
+`java_min` (Mojang's `javaVersion.majorVersion`, checked against
+`java -version` before Start). Changing version: archive world and mods,
+install the new server jars, then move each enabled mod to its build for the
+new version — a release if there is one, else any channel — via
+`version_files/update` with the *new* `game_versions` (the newer-than-installed
+rule does not apply here: going down a version is the point). Mods with no
+build, or only a client-only one, are disabled, not deleted. Going to an
+older version with an existing map renames the map folders to
+`<level>-<old version>` by default so a fresh one is generated. A new world on
+a different version than its template runs the same path without the backup.
+
+One server runs at a time, under the same scope unit as before; switching,
+deleting and copying a running world are refused. A new instance is assembled
+in `instances/.<id>.partial` and renamed into place only when every copy
+succeeded. Server jars, `libraries/` and `versions/` are copied from an
+instance on the same versions, so a copy starts offline. Deleting archives the
+world and mods into the instance's backup folder first; the original
+`server/` directory is never deleted.
+
 ## Server process supervision (`mcsm_core::ops::server`)
 
 The JVM is launched as:
@@ -170,7 +213,17 @@ Running-state is checked per action via `scope_active()`.
 - **Local jars:** identified by SHA-512 via `POST /v2/version_files`, so mods
   dropped in by hand still get enable/disable/update.
 - **Updates:** one bulk `POST /v2/version_files/update` for the whole `mods/`
-  directory.
+  directory, filtered by the instance's channel (`version_types`). The endpoint
+  returns the newest build *in the allowed channels*, not "newer than yours", so
+  an offer is kept only if it was published after the installed jar's own
+  version (`POST /v2/version_files`) — otherwise a beta install on the release
+  channel would be "updated" to an older release. Client-only builds
+  (`environment`) and pinned projects are dropped. "Update all" and the
+  before-start mode archive `mods/` first and record it for one-click rollback;
+  required dependencies of new versions are installed unless their project is
+  already present. Disabled mods are skipped and stay disabled. Mods change only
+  while the server is stopped.
+- **Remove:** jars move to `<server>/removed-mods/` (newest 20 kept) for Undo.
 - **Enable/disable:** rename `foo.jar` ⇄ `foo.jar.disabled`.
 
 ## Install (`mcsm_core::ops::install`)
@@ -273,7 +326,6 @@ imperatively and rebuild on change — simpler here than a factory.
 
 ## Deliberately out of scope for v1
 
-- Multiple server instances (single server, by request).
 - Background/daemon backups (the auto-backup timer runs only while the app is open).
 - CurseForge (Modrinth only — clean API, no auth).
 - Cloud providers other than MEGA.

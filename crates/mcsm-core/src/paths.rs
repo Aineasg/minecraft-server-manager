@@ -51,6 +51,9 @@ pub struct Paths {
     /// `<data>/cloud` — the private rclone config, cache and scratch space for
     /// cloud backups. Holds a MEGA session token, so it is created `0700`.
     pub cloud: PathBuf,
+    /// Backup/cloud subfolder of the instance `server` belongs to; `None` for
+    /// the original instance (see [`crate::instance`]).
+    pub instance: Option<String>,
 }
 
 impl Paths {
@@ -68,6 +71,7 @@ impl Paths {
             backups: data.join("backups"),
             logs: data.join("logs"),
             cloud: data.join("cloud"),
+            instance: None,
             root: data.clone(),
             data,
         }
@@ -159,6 +163,32 @@ impl Paths {
             std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
         }
         Ok(())
+    }
+
+    /// The same layout with `server`, `mods`, `mod_config` and the fallback
+    /// `backups` pointed at `instance`. `self` may already be bound to another
+    /// instance; only the data directory is taken from it.
+    #[must_use]
+    pub fn for_instance(&self, instance: &crate::instance::Instance) -> Self {
+        let server = self.data.join(&instance.dir);
+        let base_backups = self.data.join("backups");
+        Self {
+            mods: server.join("mods"),
+            mod_config: server.join("config"),
+            backups: match instance.namespace() {
+                Some(ns) => base_backups.join(ns),
+                None => base_backups,
+            },
+            instance: instance.namespace().map(str::to_string),
+            server,
+            ..self.clone()
+        }
+    }
+
+    /// `<data>/instances` — parent of every instance but the original.
+    #[must_use]
+    pub fn instances_dir(&self) -> PathBuf {
+        self.data.join(crate::instance::INSTANCES_DIR)
     }
 
     /// `<data>/server/<name>` — a file directly in the server directory.
@@ -254,5 +284,26 @@ mod tests {
         assert_eq!(walk_up_for_root(&nested, true).unwrap(), tmp);
 
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn for_instance_moves_only_the_server_side() {
+        use crate::instance::Instance;
+        let base = Paths::with_data_dir("/d");
+        let w = base.for_instance(&Instance::new("wizards".into(), "Wizards".into()));
+        assert_eq!(w.server, Path::new("/d/instances/wizards"));
+        assert_eq!(w.mods, Path::new("/d/instances/wizards/mods"));
+        assert_eq!(w.mod_config, Path::new("/d/instances/wizards/config"));
+        assert_eq!(w.backups, Path::new("/d/backups/wizards"));
+        assert_eq!(w.instance.as_deref(), Some("wizards"));
+        assert_eq!(w.state_file, base.state_file);
+        assert_eq!(w.cache, base.cache);
+        assert_eq!(w.cloud, base.cloud);
+
+        // Rebinding from another instance lands on the same original layout.
+        let back = w.for_instance(&Instance::original());
+        assert_eq!(back.server, base.server);
+        assert_eq!(back.backups, base.backups);
+        assert_eq!(back.instance, None);
     }
 }

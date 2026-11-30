@@ -21,6 +21,7 @@ use tokio::sync::oneshot;
 
 use crate::context::Context;
 use crate::ui::widgets::{arm_or_confirm, glib_escape, human_bytes};
+use crate::ui::widgets::{world_header, world_list_group};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum View {
@@ -83,12 +84,18 @@ fn pretty_timestamp(ts: &str) -> String {
 
 pub struct CloudPage {
     ctx: Context,
+    /// Bound to the selected world's MEGA folder (or the active world's
+    /// while the list of worlds shows).
     cp: CloudPaths,
+    /// The world whose MEGA archives are listed; `None` shows the list.
+    selected: Option<String>,
     view: View,
     account: Option<Account>,
     remote: Vec<RemoteEntry>,
     /// Archives waiting to be uploaded, oldest first; drained one at a time.
-    queue: VecDeque<BackupEntry>,
+    /// Each with the cloud paths of the world it belongs to, so a world
+    /// switch never sends an archive into another world's MEGA folder.
+    queue: VecDeque<(BackupEntry, CloudPaths)>,
     /// An rclone command is running. Only ever one.
     busy: bool,
     status: String,
@@ -117,6 +124,12 @@ pub struct CloudPage {
 pub enum CloudInput {
     /// The page was opened: refresh if signed in.
     Reload,
+    Pick(String),
+    Back,
+    /// A local backup of a stopped world, made here for "Back up to MEGA now".
+    DirectBackupDone(String, Result<Vec<BackupEntry>, String>),
+    /// The interval timer listed the running world's folder.
+    TickListed(CloudPaths, Result<Vec<RemoteEntry>, String>),
     /// Run (or re-run) the rclone check.
     Probe,
     /// `Ok(signed_in)` from the probe.
@@ -132,6 +145,8 @@ pub enum CloudInput {
     /// A new local archive exists; upload it when the worker is free. In
     /// interval mode automatic archives wait for the tick instead.
     Enqueue {
+        /// The world the archive belongs to.
+        world: String,
         entry: BackupEntry,
         automatic: bool,
     },
@@ -143,7 +158,11 @@ pub enum CloudInput {
     /// The interval-upload timer fired.
     UploadTick,
     /// `(name, pruned names, fresh remote list)`.
-    UploadDone(Result<(String, Vec<String>, Vec<RemoteEntry>), Failure>),
+    /// The last field is the MEGA subfolder the listing came from.
+    UploadDone(
+        Result<(String, Vec<String>, Vec<RemoteEntry>), Failure>,
+        Option<String>,
+    ),
     Restore(usize),
     Delete(usize),
     /// A restore or delete finished; `Ok` carries the status line.
@@ -181,10 +200,10 @@ impl Component for CloudPage {
                 },
                 pack_end = &gtk::Button {
                     set_label: "Back up to MEGA now",
+                    #[watch]
+                    set_visible: model.view == View::SignedIn && model.selected.is_some(),
                     set_tooltip_text: Some("Archive the world (and the mods if they changed), then upload"),
                     add_css_class: "suggested-action",
-                    #[watch]
-                    set_visible: model.view == View::SignedIn,
                     #[watch]
                     set_sensitive: !model.busy,
                     connect_clicked => CloudInput::BackupNow,
@@ -215,7 +234,7 @@ impl Component for CloudPage {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let page = adw::PreferencesPage::new();
-        let cp = CloudPaths::new(&ctx.paths);
+        let cp = CloudPaths::new(&ctx.paths());
         match cloud::discard_interrupted_sign_in(&cp) {
             Ok(0) => {}
             Ok(n) => {
@@ -254,6 +273,7 @@ impl Component for CloudPage {
 
         let mut model = CloudPage {
             ctx,
+            selected: None,
             cp,
             view: View::SignedOut,
             account: None,
@@ -284,11 +304,58 @@ impl Component for CloudPage {
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             CloudInput::Reload => {
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| self.ctx.instance(id).is_none())
+                {
+                    self.selected = None;
+                }
+                self.bind_to_selected(&sender);
                 let stale = self.last_listed.is_none_or(|t| t.elapsed() >= RELIST_AFTER);
                 if self.view == View::SignedIn && !self.busy && stale {
                     self.refresh(&sender);
                 }
             }
+            CloudInput::Pick(id) => {
+                self.selected = Some(id);
+                self.bind_to_selected(&sender);
+                if self.view == View::SignedIn && !self.busy {
+                    self.refresh(&sender);
+                }
+                self.rebuild(&sender);
+            }
+            CloudInput::Back => {
+                self.selected = None;
+                self.rebuild(&sender);
+            }
+            CloudInput::DirectBackupDone(world, result) => {
+                self.busy = false;
+                match result {
+                    Ok(entries) if entries.is_empty() => {
+                        self.status = "This world has no map or mods to back up yet.".into();
+                    }
+                    Ok(entries) => {
+                        let cp = self.cp_for(&world);
+                        for e in entries {
+                            self.queue.push_back((e, cp.clone()));
+                        }
+                        self.pump(&sender);
+                    }
+                    Err(e) => self.status = format!("Backup failed: {e}"),
+                }
+                self.rebuild(&sender);
+            }
+            CloudInput::TickListed(cp, result) => match result {
+                Ok(remote) => {
+                    let local = backup::list(&self.dir_for_cp(&cp)).unwrap_or_default();
+                    let pending = cloud::pending_uploads(&local, &remote);
+                    self.queue
+                        .extend(pending.into_iter().map(|e| (e, cp.clone())));
+                    self.pump(&sender);
+                }
+                Err(e) => self.status = format!("Scheduled upload skipped: {e}"),
+            },
             CloudInput::Probe => {
                 self.busy = true;
                 self.status = "Checking for rclone…".to_string();
@@ -376,10 +443,36 @@ impl Component for CloudPage {
                 self.pump(&sender);
             }
             CloudInput::BackupNow => {
-                self.status = "Backing up… (progress in the Dashboard console)".to_string();
-                let _ = sender.output(CloudOutput::BackupNowRequested);
+                let Some(inst) = self.selected.as_ref().and_then(|id| self.ctx.instance(id)) else {
+                    return;
+                };
+                if inst.id == self.ctx.state.borrow().active_instance {
+                    // The Dashboard owns this world's server and flushes it first.
+                    self.status = "Backing up… (progress in the Dashboard console)".to_string();
+                    let _ = sender.output(CloudOutput::BackupNowRequested);
+                    return;
+                }
+                self.busy = true;
+                self.status = format!("Backing up “{}”…", inst.name);
+                let paths = self.ctx.paths_for(&inst);
+                let dir = self.ctx.backup_dir_for(&inst);
+                let world = inst.id.clone();
+                sender.command(move |out, shutdown| {
+                    shutdown
+                        .register(async move {
+                            let r = backup::create_all(&paths, &dir)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = out.send(CloudInput::DirectBackupDone(world, r));
+                        })
+                        .drop_on_shutdown()
+                });
             }
-            CloudInput::Enqueue { entry, automatic } => {
+            CloudInput::Enqueue {
+                world,
+                entry,
+                automatic,
+            } => {
                 if self.view != View::SignedIn {
                     return;
                 }
@@ -388,7 +481,8 @@ impl Component for CloudPage {
                 if automatic && self.upload_minutes() > 0 {
                     return;
                 }
-                self.queue.push_back(entry);
+                let cp = self.cp_for(&world);
+                self.queue.push_back((entry, cp));
                 self.pump(&sender);
             }
             CloudInput::Progress(line) => self.status = line,
@@ -415,21 +509,28 @@ impl Component for CloudPage {
                 if self.view != View::SignedIn {
                     return;
                 }
-                let local = backup::list(&self.ctx.resolve_backup_dir().path).unwrap_or_default();
-                let pending = cloud::pending_uploads(&local, &self.remote);
-                if pending.is_empty() {
-                    return;
-                }
-                self.queue.extend(pending);
-                self.pump(&sender);
+                // Automatic backups are of the world that runs on Start.
+                let active = self.ctx.state.borrow().active_instance.clone();
+                let cp = self.cp_for(&active);
+                sender.command(move |out, shutdown| {
+                    shutdown
+                        .register(async move {
+                            let r = cloud::list(&cp).await.map_err(|e| e.to_string());
+                            let _ = out.send(CloudInput::TickListed(cp, r));
+                        })
+                        .drop_on_shutdown()
+                });
             }
-            CloudInput::UploadDone(result) => {
+            CloudInput::UploadDone(result, folder) => {
                 self.busy = false;
                 self.cancel = None;
                 match result {
                     Ok((name, pruned, remote)) => {
-                        self.remote = remote;
-                        self.last_listed = Some(std::time::Instant::now());
+                        // A listing of another world's folder is not this page's list.
+                        if folder == self.cp.remote_sub {
+                            self.remote = remote;
+                            self.last_listed = Some(std::time::Instant::now());
+                        }
                         self.status = if pruned.is_empty() {
                             format!("Uploaded {name}")
                         } else {
@@ -463,13 +564,18 @@ impl Component for CloudPage {
                 self.rebuild(&sender);
                 let (cancel_tx, cancel_rx) = oneshot::channel();
                 self.cancel = Some(cancel_tx);
+                let Some(inst) = self.selected.as_ref().and_then(|id| self.ctx.instance(id)) else {
+                    return;
+                };
                 let cp = self.cp.clone();
-                let paths = self.ctx.paths.clone();
-                let backup_dir = self.ctx.resolve_backup_dir().path;
+                let paths = self.ctx.paths_for(&inst);
+                let backup_dir = self.ctx.backup_dir_for(&inst);
+                let flagged = self.ctx.world_running(&inst.id);
+                let is_active = self.ctx.state.borrow().active_instance == inst.id;
                 sender.command(move |out, shutdown| {
                     shutdown
                         .register(async move {
-                            if scope_active().await {
+                            if flagged || (is_active && scope_active().await) {
                                 let _ = out.send(CloudInput::TaskDone(Err(Failure::plain(
                                     "Stop the server before restoring a backup.",
                                 ))));
@@ -633,15 +739,19 @@ impl CloudPage {
         if self.busy || self.view != View::SignedIn {
             return;
         }
-        let Some(entry) = self.queue.pop_front() else {
+        let Some((entry, cp)) = self.queue.pop_front() else {
             return;
         };
         self.busy = true;
         self.status = format!("Uploading {}…", entry.file_name);
         let (cancel_tx, cancel_rx) = oneshot::channel();
         self.cancel = Some(cancel_tx);
-        let cp = self.cp.clone();
-        let backup_dir = self.ctx.resolve_backup_dir().path;
+        // The archive's own folder: the one it was written to.
+        let backup_dir = entry
+            .path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| self.dir_for_cp(&cp));
         sender.command(move |out, shutdown| {
             shutdown
                 .register(async move {
@@ -668,7 +778,7 @@ impl CloudPage {
                         Ok::<_, Failure>((name, pruned, remote))
                     }
                     .await;
-                    let _ = out.send(CloudInput::UploadDone(r));
+                    let _ = out.send(CloudInput::UploadDone(r, cp.remote_sub.clone()));
                 })
                 .drop_on_shutdown()
         });
@@ -721,6 +831,51 @@ impl CloudPage {
         self.status = status.to_string();
     }
 
+    /// Cloud paths for `world`'s MEGA folder, keeping this page's rclone setup.
+    fn cp_for(&self, world: &str) -> CloudPaths {
+        let inst = self
+            .ctx
+            .instance(world)
+            .unwrap_or_else(|| self.ctx.state.borrow().active().clone());
+        let fresh = CloudPaths::new(&self.ctx.paths_for(&inst));
+        CloudPaths {
+            remote_sub: fresh.remote_sub,
+            fingerprint: fresh.fingerprint,
+            ..self.cp.clone()
+        }
+    }
+
+    /// The local backup folder of the world `cp` belongs to.
+    fn dir_for_cp(&self, cp: &CloudPaths) -> std::path::PathBuf {
+        let st = self.ctx.state.borrow();
+        let inst = st
+            .instances
+            .iter()
+            .find(|i| i.namespace().map(str::to_string) == cp.remote_sub)
+            .unwrap_or_else(|| st.active())
+            .clone();
+        drop(st);
+        self.ctx.backup_dir_for(&inst)
+    }
+
+    /// Point `cp` at the selected world's folder; a different folder means
+    /// the remote list is stale.
+    fn bind_to_selected(&mut self, sender: &ComponentSender<Self>) {
+        let world = self
+            .selected
+            .clone()
+            .unwrap_or_else(|| self.ctx.state.borrow().active_instance.clone());
+        let cp = self.cp_for(&world);
+        if cp.remote_sub != self.cp.remote_sub {
+            self.cp = cp;
+            self.remote.clear();
+            self.last_listed = None;
+            self.pending_restore = None;
+            self.pending_delete = None;
+            self.rebuild(sender);
+        }
+    }
+
     fn rebuild(&mut self, sender: &ComponentSender<Self>) {
         for group in self.groups.drain(..) {
             self.page.remove(&group);
@@ -733,7 +888,28 @@ impl CloudPage {
             }
             View::SignedIn => {
                 self.add_account_group(sender);
-                self.add_remote_group(sender);
+                match self.selected.as_ref().and_then(|id| self.ctx.instance(id)) {
+                    None => {
+                        let s = sender.clone();
+                        let list = world_list_group(
+                            &self.ctx,
+                            "Worlds on MEGA",
+                            "Pick a world to see, upload or restore its MEGA backups. Each world has its own folder there.",
+                            move |id| s.input(CloudInput::Pick(id)),
+                        );
+                        self.page.add(&list);
+                        self.groups.push(list);
+                    }
+                    Some(inst) => {
+                        let s = sender.clone();
+                        let header = world_header(&self.ctx, &inst, "MEGA backups", move || {
+                            s.input(CloudInput::Back)
+                        });
+                        self.page.add(&header);
+                        self.groups.push(header);
+                        self.add_remote_group(sender);
+                    }
+                }
             }
         }
     }

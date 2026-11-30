@@ -10,23 +10,31 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::instance::Instance;
 use crate::memory::{MemoryBudget, DEFAULT_TOTAL_MIB};
 use crate::util::{read_to_string_opt, write_atomic};
 
 /// Bump when a field is renamed or removed so old files can be migrated.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
     pub schema: u32,
 
-    /// Minecraft version the server is installed for, e.g. `"1.21.4"`.
-    pub minecraft_version: Option<String>,
-    /// Fabric loader version, e.g. `"0.16.9"`.
-    pub loader_version: Option<String>,
-    /// Fabric installer version used to build the launcher jar URL, e.g. `"1.0.1"`.
-    pub installer_version: Option<String>,
+    /// Schema-1 location of the installed versions; read once by
+    /// [`migrate`](Self::migrate) into the original instance and never written.
+    #[serde(rename = "minecraft_version", skip_serializing)]
+    pub legacy_minecraft_version: Option<String>,
+    #[serde(rename = "loader_version", skip_serializing)]
+    pub legacy_loader_version: Option<String>,
+    #[serde(rename = "installer_version", skip_serializing)]
+    pub legacy_installer_version: Option<String>,
+
+    /// Every world the manager knows. Never empty after [`load`](Self::load).
+    pub instances: Vec<Instance>,
+    /// Id of the instance the pages show and the Start button launches.
+    pub active_instance: String,
     /// Show Minecraft snapshots in the version picker.
     pub allow_snapshots: bool,
 
@@ -110,9 +118,11 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             schema: SCHEMA_VERSION,
-            minecraft_version: None,
-            loader_version: None,
-            installer_version: None,
+            legacy_minecraft_version: None,
+            legacy_loader_version: None,
+            legacy_installer_version: None,
+            instances: vec![Instance::original()],
+            active_instance: Instance::original().id,
             allow_snapshots: false,
             eula_accepted: false,
             memory: MemorySettings::default(),
@@ -138,6 +148,9 @@ impl AppState {
             path: path.to_path_buf(),
             source,
         })?;
+        if state.schema < SCHEMA_VERSION {
+            snapshot_before_migration(path, state.schema)?;
+        }
         state.migrate();
         Ok(state)
     }
@@ -170,11 +183,81 @@ impl AppState {
             );
         }
 
-        // No field renames yet. When SCHEMA_VERSION is bumped, add an arm here
-        // (they must test `from`, not `self.schema`):
-        //   if from < 2 { self.new_name = std::mem::take(&mut self.old_name); }
+        // Arms must test `from`, not `self.schema`.
+        if from < 2 {
+            // The single server becomes the original instance, in place.
+            if !self.instances.iter().any(Instance::is_original) {
+                self.instances.insert(0, Instance::original());
+            }
+            let original = self
+                .instances
+                .iter_mut()
+                .find(|i| i.is_original())
+                .expect("inserted above");
+            original.minecraft_version = original
+                .minecraft_version
+                .take()
+                .or(self.legacy_minecraft_version.take());
+            original.loader_version = original
+                .loader_version
+                .take()
+                .or(self.legacy_loader_version.take());
+            original.installer_version = original
+                .installer_version
+                .take()
+                .or(self.legacy_installer_version.take());
+        }
+        self.legacy_minecraft_version = None;
+        self.legacy_loader_version = None;
+        self.legacy_installer_version = None;
 
+        self.repair_instances();
         self.schema = SCHEMA_VERSION;
+    }
+
+    /// Keep the instance list usable after a hand edit: drop entries with an
+    /// unsafe id or a directory outside the manager, drop duplicate ids, keep
+    /// at least one instance, and point `active_instance` at one that exists.
+    fn repair_instances(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.instances.retain(|i| {
+            let dir_ok = i.is_original()
+                || i.dir == Path::new(crate::instance::INSTANCES_DIR).join(&i.id);
+            let keep = crate::instance::valid_id(&i.id) && dir_ok && seen.insert(i.id.clone());
+            if !keep {
+                tracing::warn!(id = %i.id, dir = %i.dir.display(), "ignoring an invalid instance in state.toml");
+            }
+            keep
+        });
+        if self.instances.is_empty() {
+            self.instances.push(Instance::original());
+        }
+        if !self.instances.iter().any(|i| i.id == self.active_instance) {
+            self.active_instance = self.instances[0].id.clone();
+        }
+    }
+
+    /// The instance the pages show and Start launches.
+    #[must_use]
+    pub fn active(&self) -> &Instance {
+        self.instances
+            .iter()
+            .find(|i| i.id == self.active_instance)
+            .unwrap_or(&self.instances[0])
+    }
+
+    pub fn active_mut(&mut self) -> &mut Instance {
+        let idx = self
+            .instances
+            .iter()
+            .position(|i| i.id == self.active_instance)
+            .unwrap_or(0);
+        &mut self.instances[idx]
+    }
+
+    #[must_use]
+    pub fn instance(&self, id: &str) -> Option<&Instance> {
+        self.instances.iter().find(|i| i.id == id)
     }
 
     /// Persist to `path` atomically.
@@ -196,9 +279,14 @@ impl AppState {
     /// a backup should use [`resolve_backup_dir`](Self::resolve_backup_dir).
     #[must_use]
     pub fn backup_dir(&self, paths: &crate::Paths) -> std::path::PathBuf {
-        self.backup_dir
+        let base = self
+            .backup_dir
             .clone()
-            .unwrap_or_else(|| paths.default_backup_dir())
+            .unwrap_or_else(|| paths.default_backup_dir());
+        match &paths.instance {
+            Some(ns) => base.join(ns),
+            None => base,
+        }
     }
 
     /// The backup directory to actually use right now, healing a broken one.
@@ -238,10 +326,7 @@ impl AppState {
     /// Everything is installed and the EULA is accepted, so a start is possible.
     #[must_use]
     pub fn ready_to_launch(&self) -> bool {
-        self.eula_accepted
-            && self.minecraft_version.is_some()
-            && self.loader_version.is_some()
-            && self.installer_version.is_some()
+        self.eula_accepted && self.active().installed()
     }
 
     /// JVM arguments that precede `-jar fabric-server-launch.jar nogui`.
@@ -258,6 +343,19 @@ impl AppState {
         args.extend(self.extra_jvm_args.iter().cloned());
         args
     }
+}
+
+/// Copy `state.toml` to `state.toml.schema-<from>.bak` before a migration
+/// rewrites it, so a downgrade or a migration bug can always be undone. An
+/// existing snapshot is kept: it is the oldest copy of that schema.
+fn snapshot_before_migration(path: &Path, from: u32) -> Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".schema-{from}.bak"));
+    let snapshot = path.with_file_name(name);
+    if !snapshot.exists() {
+        std::fs::copy(path, &snapshot).map_err(|e| Error::io(&snapshot, e))?;
+    }
+    Ok(())
 }
 
 /// Aikar's flags for heaps up to ~12 GiB, with `-XX:+AlwaysPreTouch` removed on
@@ -297,10 +395,7 @@ mod tests {
 
     #[test]
     fn round_trips_through_toml() {
-        let s = AppState {
-            minecraft_version: Some("1.21.4".into()),
-            loader_version: Some("0.16.9".into()),
-            installer_version: Some("1.0.1".into()),
+        let mut s = AppState {
             eula_accepted: true,
             memory: MemorySettings {
                 total_mib: 8192,
@@ -309,10 +404,15 @@ mod tests {
             ..AppState::default()
         };
 
+        let main = s.active_mut();
+        main.minecraft_version = Some("1.21.4".into());
+        main.loader_version = Some("0.16.9".into());
+        main.installer_version = Some("1.0.1".into());
+
         let text = toml::to_string_pretty(&s).unwrap();
         let back: AppState = toml::from_str(&text).unwrap();
 
-        assert_eq!(back.minecraft_version.as_deref(), Some("1.21.4"));
+        assert_eq!(back.active().minecraft_version.as_deref(), Some("1.21.4"));
         assert!(back.ready_to_launch());
         assert_eq!(back.memory.total_mib, 8192);
     }
@@ -419,5 +519,88 @@ mod tests {
         assert_eq!(s.auto_backup_keep, 3);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The exact shape of a schema-1 file written by the previous release.
+    const SCHEMA_1: &str = "schema = 1\nminecraft_version = \"26.3\"\nloader_version = \"0.19.5\"\n\
+installer_version = \"1.1.2\"\nallow_snapshots = false\neula_accepted = true\ngc_preset = \"aikar\"\n\
+extra_jvm_args = []\nauto_restart = true\nauto_backup_minutes = 5\nauto_backup_keep = 3\n\
+cloud_upload_minutes = 1440\nbackup_dir = \"/srv/backups\"\n\n[memory]\ntotal_mib = 10240\nxmx_mib = 6528\n";
+
+    #[test]
+    fn schema_1_becomes_the_original_instance_with_a_snapshot() {
+        let dir = std::env::temp_dir().join(format!("mcsm-v1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.toml");
+        std::fs::write(&path, SCHEMA_1).unwrap();
+
+        let s = AppState::load(&path).unwrap();
+        assert_eq!(s.instances.len(), 1);
+        let main = s.active();
+        assert!(main.is_original());
+        assert_eq!(main.minecraft_version.as_deref(), Some("26.3"));
+        assert_eq!(main.loader_version.as_deref(), Some("0.19.5"));
+        assert_eq!(main.installer_version.as_deref(), Some("1.1.2"));
+        assert!(s.ready_to_launch());
+        assert_eq!(s.memory.xmx_mib, Some(6528));
+        assert_eq!(s.auto_backup_keep, 3);
+
+        let snapshot = dir.join("state.toml.schema-1.bak");
+        assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), SCHEMA_1);
+
+        s.save(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let table: toml::Table = toml::from_str(&saved).unwrap();
+        assert!(
+            !table.contains_key("minecraft_version"),
+            "legacy key is not written back:\n{saved}"
+        );
+        assert_eq!(
+            table["instances"][0]["minecraft_version"].as_str(),
+            Some("26.3")
+        );
+        assert!(saved.contains("schema = 2"));
+
+        // A second load is a no-op: same versions, snapshot untouched.
+        let again = AppState::load(&path).unwrap();
+        assert_eq!(again.active().minecraft_version.as_deref(), Some("26.3"));
+        assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), SCHEMA_1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hand_edited_instances_are_repaired_not_trusted() {
+        let text = "schema = 2\nactive_instance = \"gone\"\n\
+[[instances]]\nid = \"main\"\nname = \"Main\"\ndir = \"server\"\n\
+[[instances]]\nid = \"evil\"\nname = \"Evil\"\ndir = \"../../home\"\n\
+[[instances]]\nid = \"../x\"\nname = \"Bad id\"\ndir = \"instances/../x\"\n\
+[[instances]]\nid = \"main\"\nname = \"Dupe\"\ndir = \"server\"\n\
+[[instances]]\nid = \"wizards\"\nname = \"Wizards\"\ndir = \"instances/wizards\"\n";
+        let mut s: AppState = toml::from_str(text).unwrap();
+        s.migrate();
+        let ids: Vec<&str> = s.instances.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["main", "wizards"]);
+        assert_eq!(
+            s.active_instance, "main",
+            "a missing active id falls back to the first"
+        );
+    }
+
+    #[test]
+    fn backup_dir_is_namespaced_per_world_but_the_base_is_not() {
+        let base = crate::Paths::with_data_dir("/d");
+        let state = AppState {
+            backup_dir: Some("/b".into()),
+            ..AppState::default()
+        };
+        assert_eq!(state.backup_dir(&base), Path::new("/b"));
+        let wiz = base.for_instance(&Instance::new("wizards".into(), "Wizards".into()));
+        assert_eq!(state.backup_dir(&wiz), Path::new("/b/wizards"));
+        assert_eq!(
+            state.backup_dir,
+            Some("/b".into()),
+            "the setting itself is untouched"
+        );
     }
 }

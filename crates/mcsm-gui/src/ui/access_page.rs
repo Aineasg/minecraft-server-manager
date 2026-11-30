@@ -19,7 +19,7 @@ use mcsm_core::ops::server::scope_active;
 use relm4::prelude::*;
 
 use crate::context::Context;
-use crate::ui::widgets::glib_escape;
+use crate::ui::widgets::{glib_escape, world_header, world_list_group};
 
 /// A pending access change, carried through the "is the server running?" check.
 #[derive(Debug, Clone)]
@@ -33,6 +33,8 @@ pub enum AccessAction {
 
 pub struct AccessPage {
     ctx: Context,
+    /// The world being edited; `None` shows the list of worlds.
+    selected: Option<String>,
     ops: Vec<OpEntry>,
     whitelist: Vec<WhitelistEntry>,
     bans: Vec<BannedPlayer>,
@@ -45,6 +47,8 @@ pub struct AccessPage {
 #[derive(Debug)]
 pub enum AccessInput {
     Reload,
+    Pick(String),
+    Back,
     AddOp(String),
     AddWhitelist(String),
     AddBan(String),
@@ -82,6 +86,8 @@ impl Component for AccessPage {
             page -> adw::PreferencesPage { set_vexpand: true },
 
             gtk::ActionBar {
+                #[watch]
+                set_visible: model.selected.is_some(),
                 pack_start = &gtk::Label {
                     add_css_class: "dim-label",
                     #[watch]
@@ -104,6 +110,7 @@ impl Component for AccessPage {
         let page = adw::PreferencesPage::new();
         let mut model = AccessPage {
             ctx,
+            selected: None,
             ops: Vec::new(),
             whitelist: Vec::new(),
             bans: Vec::new(),
@@ -121,7 +128,23 @@ impl Component for AccessPage {
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             AccessInput::Reload => {
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| self.ctx.instance(id).is_none())
+                {
+                    self.selected = None;
+                }
                 self.reload();
+                self.rebuild(&sender);
+            }
+            AccessInput::Pick(id) => {
+                self.selected = Some(id);
+                self.reload();
+                self.rebuild(&sender);
+            }
+            AccessInput::Back => {
+                self.selected = None;
                 self.rebuild(&sender);
             }
             AccessInput::AddOp(name) => self.dispatch(AccessAction::AddOp(name), &sender),
@@ -148,13 +171,14 @@ impl Component for AccessPage {
                 }
                 self.status = "Resolving UUIDs…".to_string();
                 let http = self.ctx.http.clone();
+                let (flagged, is_active) = self.run_state();
                 sender.command(move |out, shutdown| {
                     shutdown
                         .register(async move {
                             // While the server runs it holds these JSON files
                             // and rewrites them wholesale; direct edits here
                             // would be silently thrown away. Refuse instead.
-                            if scope_active().await {
+                            if flagged || (is_active && scope_active().await) {
                                 let _ = out.send(AccessInput::ResolveBlocked(
                                     "Stop the server before resolving UUIDs — \
                                      while it runs the server rewrites these files."
@@ -208,8 +232,22 @@ impl Component for AccessPage {
 }
 
 impl AccessPage {
+    fn paths(&self) -> mcsm_core::Paths {
+        match self.selected.as_ref().and_then(|id| self.ctx.instance(id)) {
+            Some(inst) => self.ctx.paths_for(&inst),
+            None => self.ctx.paths(),
+        }
+    }
+
+    /// `(known to be running, is the active world)` for the selected world.
+    fn run_state(&self) -> (bool, bool) {
+        let id = self.selected.clone().unwrap_or_default();
+        let is_active = self.ctx.state.borrow().active_instance == id;
+        (self.ctx.world_running(&id), is_active)
+    }
+
     fn reload(&mut self) {
-        let dir = &self.ctx.paths.server;
+        let dir = &self.paths().server;
         self.ops = access::load(dir, AccessFile::Ops).unwrap_or_default();
         self.whitelist = access::load(dir, AccessFile::Whitelist).unwrap_or_default();
         self.bans = access::load(dir, AccessFile::BannedPlayers).unwrap_or_default();
@@ -224,7 +262,7 @@ impl AccessPage {
     }
 
     fn save(&mut self, file: AccessFile) {
-        let dir = &self.ctx.paths.server;
+        let dir = &self.paths().server;
         let result = match file {
             AccessFile::Ops => access::save(dir, file, &self.ops),
             AccessFile::Whitelist => access::save(dir, file, &self.whitelist),
@@ -260,10 +298,13 @@ impl AccessPage {
                 return;
             }
         }
+        // Only the active world can be running; a console command must never
+        // reach the running server on behalf of a different world.
+        let (flagged, is_active) = self.run_state();
         sender.command(move |out, shutdown| {
             shutdown
                 .register(async move {
-                    let running = scope_active().await;
+                    let running = flagged || (is_active && scope_active().await);
                     let _ = out.send(AccessInput::Apply { running, action });
                 })
                 .drop_on_shutdown()
@@ -387,6 +428,25 @@ impl AccessPage {
         for group in self.groups.drain(..) {
             self.page.remove(&group);
         }
+
+        let Some(inst) = self.selected.as_ref().and_then(|id| self.ctx.instance(id)) else {
+            let s = sender.clone();
+            let list = world_list_group(
+                &self.ctx,
+                "Player access",
+                "Pick a world to manage its operators, whitelist and bans. Each world has its own lists.",
+                move |id| s.input(AccessInput::Pick(id)),
+            );
+            self.page.add(&list);
+            self.groups.push(list);
+            return;
+        };
+        let s = sender.clone();
+        let header = world_header(&self.ctx, &inst, "player access", move || {
+            s.input(AccessInput::Back)
+        });
+        self.page.add(&header);
+        self.groups.push(header);
 
         let ops_rows: Vec<(String, String)> = self
             .ops

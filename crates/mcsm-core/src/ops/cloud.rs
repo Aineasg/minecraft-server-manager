@@ -70,18 +70,29 @@ pub struct CloudPaths {
     pub fingerprint: PathBuf,
     /// The rclone binary. `"rclone"` (found on `PATH`) outside tests.
     pub rclone: PathBuf,
+    /// The instance subfolder under the MEGA folder; `None` for the original
+    /// instance. Only ever a [`valid_id`](crate::instance::valid_id).
+    pub remote_sub: Option<String>,
 }
 
 impl CloudPaths {
     #[must_use]
     pub fn new(paths: &Paths) -> Self {
         let dir = paths.cloud.clone();
+        let remote_sub = paths
+            .instance
+            .clone()
+            .filter(|ns| crate::instance::valid_id(ns));
         Self {
             config: dir.join("rclone.conf"),
             cache_dir: dir.join("cache"),
             temp_dir: dir.join("tmp"),
-            fingerprint: dir.join("mods.fingerprint"),
+            fingerprint: match &remote_sub {
+                Some(ns) => dir.join(format!("mods-{ns}.fingerprint")),
+                None => dir.join("mods.fingerprint"),
+            },
             rclone: PathBuf::from("rclone"),
+            remote_sub,
             dir,
         }
     }
@@ -110,12 +121,19 @@ pub enum Command {
     },
 }
 
-fn remote_root() -> String {
-    format!("{REMOTE}:{REMOTE_DIR}")
+fn remote_root(cp: &CloudPaths) -> String {
+    match cp
+        .remote_sub
+        .as_deref()
+        .filter(|ns| crate::instance::valid_id(ns))
+    {
+        Some(ns) => format!("{REMOTE}:{REMOTE_DIR}/{ns}"),
+        None => format!("{REMOTE}:{REMOTE_DIR}"),
+    }
 }
 
-fn remote_path(name: &str) -> String {
-    format!("{REMOTE}:{REMOTE_DIR}/{name}")
+fn remote_path(cp: &CloudPaths, name: &str) -> String {
+    format!("{}/{name}", remote_root(cp))
 }
 
 impl Command {
@@ -146,7 +164,7 @@ impl Command {
             Self::Version | Self::Obscure => {} // returned above
             Self::Mkdir => {
                 a.push("mkdir".into());
-                a.push(remote_root().into());
+                a.push(remote_root(cp).into());
             }
             Self::About => {
                 a.push("about".into());
@@ -156,7 +174,7 @@ impl Command {
             Self::List => {
                 a.push("lsjson".into());
                 a.push("--files-only".into());
-                a.push(remote_root().into());
+                a.push(remote_root(cp).into());
             }
             Self::Upload { local } => {
                 a.push("copyto".into());
@@ -166,17 +184,17 @@ impl Command {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                a.push(remote_path(&name).into());
+                a.push(remote_path(cp, &name).into());
             }
             Self::Download { name, local } => {
                 a.push("copyto".into());
                 a.extend(stats.iter().map(|s| OsString::from(*s)));
-                a.push(remote_path(name).into());
+                a.push(remote_path(cp, name).into());
                 a.push(local.clone().into_os_string());
             }
             Self::Delete { name } => {
                 a.push("deletefile".into());
-                a.push(remote_path(name).into());
+                a.push(remote_path(cp, name).into());
             }
         }
         a
@@ -819,6 +837,52 @@ mod tests {
         args.iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn an_instance_gets_its_own_remote_folder_and_fingerprint() {
+        let base = crate::Paths::with_root("/srv/mc");
+        let wiz = base.for_instance(&crate::Instance::new("wizards".into(), "Wizards".into()));
+        let wcp = CloudPaths::new(&wiz);
+        assert_eq!(
+            wcp.fingerprint,
+            Path::new("/srv/mc/data/cloud/mods-wizards.fingerprint")
+        );
+        assert_eq!(
+            cp().fingerprint,
+            Path::new("/srv/mc/data/cloud/mods.fingerprint")
+        );
+        for cmd in [
+            Command::Mkdir,
+            Command::List,
+            Command::Delete {
+                name: "world-2026-09-21_18-30-00.tar.zst".into(),
+            },
+        ] {
+            let args = strs(&cmd.args(&wcp));
+            let remote: Vec<&String> = args.iter().filter(|a| a.contains("mega:")).collect();
+            assert_eq!(remote.len(), 1, "{args:?}");
+            assert!(
+                remote[0].starts_with("mega:Minecraft Server Manager/wizards"),
+                "{args:?}"
+            );
+        }
+        // The original instance keeps the top-level folder its archives already use.
+        let main = strs(&Command::List.args(&cp()));
+        assert!(
+            main.iter().any(|a| a == "mega:Minecraft Server Manager"),
+            "{main:?}"
+        );
+
+        // A subfolder that is not a valid id never reaches argv.
+        let mut evil = wcp.clone();
+        evil.remote_sub = Some("../../other".into());
+        let args = strs(&Command::List.args(&evil));
+        assert!(
+            args.iter().any(|a| a == "mega:Minecraft Server Manager"),
+            "{args:?}"
+        );
+        assert!(!args.iter().any(|a| a.contains("..")), "{args:?}");
     }
 
     /// Invariants 1–3 of the spec, over every command: at most one local

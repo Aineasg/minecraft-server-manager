@@ -11,7 +11,9 @@ use mcsm_core::ops::server::scope_active;
 use relm4::prelude::*;
 
 use crate::context::Context;
-use crate::ui::widgets::{arm_or_confirm, glib_escape, human_bytes, open_folder};
+use crate::ui::widgets::{
+    arm_or_confirm, glib_escape, human_bytes, open_folder, world_header, world_list_group,
+};
 
 /// Auto-backup interval choices: label and minutes (`0` = off).
 const INTERVALS: [(&str, u64); 9] = [
@@ -38,6 +40,8 @@ const KEEP_CHOICES: [(&str, u64); 6] = [
 
 pub struct BackupsPage {
     ctx: Context,
+    /// The world whose backups are listed; `None` shows the list of worlds.
+    selected: Option<String>,
     entries: Vec<BackupEntry>,
     /// The folder the list is showing — the resolved one, which is the
     /// `<data>/backups` fallback when the configured folder is not writable.
@@ -57,6 +61,10 @@ pub struct BackupsPage {
 #[derive(Debug)]
 pub enum BackupsInput {
     Reload,
+    Pick(String),
+    Back,
+    /// A backup made on this page (a world that is not running) finished.
+    DirectBackupDone(Result<Vec<BackupEntry>, String>),
     RequestBackup,
     /// Show the backup folder in the file manager.
     OpenFolder,
@@ -73,8 +81,11 @@ pub enum BackupsInput {
 
 #[derive(Debug)]
 pub enum BackupsOutput {
-    /// The user pressed "Back up world now".
+    /// The user pressed "Back up now" on the world that runs on Start.
     BackupNowRequested,
+    /// Archives this page wrote for a world that is not running; queued for
+    /// that world's cloud folder.
+    Created(String, Vec<BackupEntry>),
     /// The auto-backup timer fired.
     AutoBackupDue,
 }
@@ -94,6 +105,8 @@ impl Component for BackupsPage {
             page -> adw::PreferencesPage { set_vexpand: true },
 
             gtk::ActionBar {
+                #[watch]
+                set_visible: model.selected.is_some(),
                 pack_start = &gtk::Label {
                     add_css_class: "dim-label",
                     #[watch]
@@ -125,6 +138,7 @@ impl Component for BackupsPage {
         let mut model = BackupsPage {
             backup_dir: ctx.backup_dir(),
             ctx,
+            selected: None,
             entries: Vec::new(),
             busy: false,
             status: String::new(),
@@ -144,7 +158,47 @@ impl Component for BackupsPage {
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             BackupsInput::Reload => {
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| self.ctx.instance(id).is_none())
+                {
+                    self.selected = None;
+                }
                 self.reload();
+                self.rebuild(&sender);
+            }
+            BackupsInput::Pick(id) => {
+                self.selected = Some(id);
+                self.pending_restore = None;
+                self.pending_delete = None;
+                self.reload();
+                self.rebuild(&sender);
+            }
+            BackupsInput::Back => {
+                self.selected = None;
+                self.reload();
+                self.rebuild(&sender);
+            }
+            BackupsInput::DirectBackupDone(result) => {
+                self.busy = false;
+                self.reload();
+                match result {
+                    Ok(entries) => {
+                        self.status = format!(
+                            "Backed up: {}",
+                            entries
+                                .iter()
+                                .map(|e| e.file_name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        if let Some(id) = self.selected.clone() {
+                            let _ = sender.output(BackupsOutput::Created(id, entries));
+                        }
+                    }
+                    Err(e) => self.status = format!("Backup failed: {e}"),
+                }
                 self.rebuild(&sender);
             }
             BackupsInput::OpenFolder => {
@@ -157,10 +211,35 @@ impl Component for BackupsPage {
                 self.status = msg;
             }
             BackupsInput::RequestBackup => {
+                let Some(inst) = self.selected.as_ref().and_then(|id| self.ctx.instance(id)) else {
+                    return;
+                };
                 self.busy = true;
-                self.status = "Backing up… (progress in the Dashboard console)".to_string();
+                if inst.id == self.ctx.state.borrow().active_instance {
+                    // The Dashboard owns this world's server and flushes it first.
+                    self.status = "Backing up… (progress in the Dashboard console)".to_string();
+                    self.rebuild(&sender);
+                    let _ = sender.output(BackupsOutput::BackupNowRequested);
+                    return;
+                }
+                self.status = format!("Backing up “{}”…", inst.name);
                 self.rebuild(&sender);
-                let _ = sender.output(BackupsOutput::BackupNowRequested);
+                let paths = self.ctx.paths_for(&inst);
+                let dir = self.backup_dir.clone();
+                sender.command(move |out, shutdown| {
+                    shutdown
+                        .register(async move {
+                            let r = match backup::create_all(&paths, &dir).await {
+                                Ok(v) if v.is_empty() => {
+                                    Err("this world has no map or mods yet".to_string())
+                                }
+                                Ok(v) => Ok(v),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            let _ = out.send(BackupsInput::DirectBackupDone(r));
+                        })
+                        .drop_on_shutdown()
+                });
             }
             BackupsInput::BackupDone(result) => {
                 self.busy = false;
@@ -205,11 +284,16 @@ impl Component for BackupsPage {
                 }
                 self.busy = true;
                 self.status = format!("Restoring {}…", entry.file_name);
-                let ctx = self.ctx.clone();
+                let Some(inst) = self.selected.as_ref().and_then(|id| self.ctx.instance(id)) else {
+                    return;
+                };
+                let paths = self.ctx.paths_for(&inst);
+                let flagged = self.ctx.world_running(&inst.id);
+                let is_active = self.ctx.state.borrow().active_instance == inst.id;
                 sender.command(move |out, shutdown| {
                     shutdown
                         .register(async move {
-                            if scope_active().await {
+                            if flagged || (is_active && scope_active().await) {
                                 let _ = out.send(BackupsInput::TaskDone(Err(
                                     "Stop the server before restoring a backup.".to_string(),
                                 )));
@@ -217,10 +301,10 @@ impl Component for BackupsPage {
                             }
                             let r = match entry.kind() {
                                 BackupKind::World => {
-                                    let level = backup::level_name(&ctx.paths);
-                                    backup::restore(&ctx.paths, &entry, &level).await
+                                    let level = backup::level_name(&paths);
+                                    backup::restore(&paths, &entry, &level).await
                                 }
-                                BackupKind::Mods => backup::restore_mods(&ctx.paths, &entry).await,
+                                BackupKind::Mods => backup::restore_mods(&paths, &entry).await,
                             }
                             .map(|()| format!("Restored {}", entry.file_name))
                             .map_err(|e| e.to_string());
@@ -281,7 +365,12 @@ impl BackupsPage {
         // Show the folder backups actually land in, which is the fallback when
         // the configured one is unwritable — otherwise a successful backup
         // would never show up in this list.
-        self.backup_dir = self.ctx.resolve_backup_dir().path;
+        let Some(inst) = self.selected.as_ref().and_then(|id| self.ctx.instance(id)) else {
+            self.entries.clear();
+            self.status.clear();
+            return;
+        };
+        self.backup_dir = self.ctx.backup_dir_for(&inst);
         self.entries = backup::list(&self.backup_dir).unwrap_or_default();
         let total: u64 = self.entries.iter().map(|e| e.size_bytes).sum();
         let autos = self.entries.iter().filter(|e| e.is_automatic()).count();
@@ -316,6 +405,24 @@ impl BackupsPage {
             self.page.remove(&group);
         }
         self.add_schedule_group(sender);
+        let Some(inst) = self.selected.as_ref().and_then(|id| self.ctx.instance(id)) else {
+            let s = sender.clone();
+            let list = world_list_group(
+                &self.ctx,
+                "Backups",
+                "Pick a world to see, make or restore its backups. Each world keeps its own.",
+                move |id| s.input(BackupsInput::Pick(id)),
+            );
+            self.page.add(&list);
+            self.groups.push(list);
+            return;
+        };
+        let s = sender.clone();
+        let header = world_header(&self.ctx, &inst, "backups", move || {
+            s.input(BackupsInput::Back)
+        });
+        self.page.add(&header);
+        self.groups.push(header);
         self.add_list_group(sender);
     }
 
@@ -323,7 +430,7 @@ impl BackupsPage {
         let group = adw::PreferencesGroup::new();
         group.set_title("Automatic backups");
         group.set_description(Some(
-            "Runs only while this app is open. A running server is flushed with `save-all` first.",
+            "Backs up the world that runs on Start, only while this app is open. A running server is flushed with `save-all` first.",
         ));
 
         let interval_labels: Vec<&str> = INTERVALS.iter().map(|(l, _)| *l).collect();

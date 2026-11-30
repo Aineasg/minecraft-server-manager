@@ -1,32 +1,23 @@
-//! Settings: pick the Minecraft/Fabric version and install it, tune the memory
-//! budget and JVM, point at a `java` binary, and accept the EULA.
+//! Settings shared by every world: the memory budget and JVM, the `java`
+//! binary, the EULA, and the backup folder. Each world's Minecraft version is
+//! chosen on the Worlds page.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use adw::prelude::*;
 use mcsm_core::memory::MemoryBudget;
-use mcsm_core::net::fabric::{self, GameVersion};
-use mcsm_core::net::Http;
-use mcsm_core::ops::install::{self, InstallPlan, InstallProgress};
-use mcsm_core::ops::server::scope_active;
 use mcsm_core::state::GcPreset;
 use relm4::gtk::gio;
 use relm4::prelude::*;
 
 use crate::context::{Context, LAUNCHER_JAR};
+use crate::ui::versions::string_list;
 use crate::ui::widgets::gib;
 
 pub struct SettingsPage {
     ctx: Context,
-    game_versions: Vec<GameVersion>,
-    loader_versions: Vec<String>,
-    installer_version: Option<String>,
-    /// Minecraft ids currently offered (respecting the snapshot toggle).
-    mc_choices: Vec<String>,
-    selected_mc: Option<String>,
-    selected_loader: Option<String>,
-    installing: bool,
+    /// Outcome of the last action on this page.
     status_line: String,
     /// Created once; the heap bounds are adjusted in place when the ceiling
     /// changes, never rebuilt on every view update.
@@ -40,42 +31,28 @@ pub struct SettingsPage {
 
 #[derive(Debug)]
 pub enum SettingsInput {
-    MetaLoaded(Result<Meta, String>),
-    McSelected(u32),
-    LoaderSelected(u32),
-    SnapshotsToggled(bool),
     EulaToggled(bool),
     AutoRestartToggled(bool),
     GcSelected(u32),
     TotalCeilingChanged(f64),
     HeapChanged(f64),
     JavaPathEdited(String),
-    Install,
-    InstallProgress(String),
-    InstallFinished(Result<(), String>),
     SaveJvm,
     /// Debounced write of the Java-path edit; carries the generation it was
     /// scheduled at so stale timers become no-ops.
     FlushState(u64),
     BackupDirEdited(String),
     BrowseBackupDir,
+    /// The world list changed: keep every world's eula.txt in step.
+    Reload,
 }
 
 #[derive(Debug)]
 pub enum SettingsOutput {
     /// Settings that affect other pages / the banner changed.
     Changed,
-    /// A server install completed.
-    Installed,
     /// The backup folder was changed; the Backups page should reload.
     BackupDirChanged,
-}
-
-#[derive(Debug, Clone)]
-pub struct Meta {
-    game: Vec<GameVersion>,
-    loaders: Vec<String>,
-    installer: String,
 }
 
 #[relm4::component(pub)]
@@ -88,62 +65,13 @@ impl Component for SettingsPage {
     view! {
         adw::PreferencesPage {
             add = &adw::PreferencesGroup {
-                set_title: "Server version",
+                set_title: "Settings for every world",
                 #[watch]
-                set_description: Some(model.status_line.as_str()),
-
-                #[name = "mc_row"]
-                adw::ComboRow {
-                    set_title: "Minecraft version",
-                    #[watch]
-                    #[block_signal(mc_selected)]
-                    set_model: Some(&string_list(&model.mc_choices)),
-                    #[watch]
-                    #[block_signal(mc_selected)]
-                    set_selected: model.selected_index(&model.mc_choices, &model.selected_mc),
-                    connect_selected_notify[sender] => move |row| {
-                        sender.input(SettingsInput::McSelected(row.selected()));
-                    } @mc_selected,
-                },
-
-                #[name = "loader_row"]
-                adw::ComboRow {
-                    set_title: "Fabric loader",
-                    #[watch]
-                    #[block_signal(loader_selected)]
-                    set_model: Some(&string_list(&model.loader_versions)),
-                    #[watch]
-                    #[block_signal(loader_selected)]
-                    set_selected: model.selected_index(&model.loader_versions, &model.selected_loader),
-                    connect_selected_notify[sender] => move |row| {
-                        sender.input(SettingsInput::LoaderSelected(row.selected()));
-                    } @loader_selected,
-                },
-
-                adw::SwitchRow {
-                    set_title: "Show Minecraft snapshots",
-                    #[watch]
-                    set_active: model.ctx.state.borrow().allow_snapshots,
-                    connect_active_notify[sender] => move |row| {
-                        sender.input(SettingsInput::SnapshotsToggled(row.is_active()));
-                    },
-                },
-
-                adw::ActionRow {
-                    set_title: "Install / reinstall server",
-                    set_subtitle: "Downloads the vanilla server jar and the Fabric launcher into data/server",
-                    add_suffix = &gtk::Button {
-                        set_valign: gtk::Align::Center,
-                        set_label: "Install",
-                        add_css_class: "suggested-action",
-                        #[watch]
-                        set_sensitive: !model.installing
-                            && model.selected_mc.is_some()
-                            && model.selected_loader.is_some()
-                            && model.installer_version.is_some(),
-                        connect_clicked => SettingsInput::Install,
-                    },
-                },
+                set_description: Some(if model.status_line.is_empty() {
+                    "Memory, Java, the EULA and the backup folder apply to all worlds. Each world's Minecraft version is set on the Worlds page."
+                } else {
+                    model.status_line.as_str()
+                }),
             },
 
             add = &adw::PreferencesGroup {
@@ -247,7 +175,7 @@ impl Component for SettingsPage {
                     set_title: "Backup folder",
                     #[watch]
                     #[block_signal(backup_dir_edited)]
-                    set_text: &model.ctx.backup_dir().display().to_string(),
+                    set_text: &model.ctx.base_backup_dir().display().to_string(),
                     connect_changed[sender] => move |row| {
                         sender.input(SettingsInput::BackupDirEdited(row.text().to_string()));
                     } @backup_dir_edited,
@@ -304,14 +232,7 @@ impl Component for SettingsPage {
             0.0,
         );
         let model = SettingsPage {
-            selected_mc: state.minecraft_version.clone(),
-            selected_loader: state.loader_version.clone(),
-            installer_version: state.installer_version.clone(),
-            mc_choices: Vec::new(),
-            game_versions: Vec::new(),
-            loader_versions: Vec::new(),
-            installing: false,
-            status_line: "Loading available versions…".to_string(),
+            status_line: String::new(),
             ceiling_adj,
             heap_adj,
             save_generation: 0,
@@ -319,42 +240,13 @@ impl Component for SettingsPage {
         };
         drop(state);
 
-        let http = ctx.http.clone();
-        sender.oneshot_command(async move { SettingsInput::MetaLoaded(load_meta(&http).await) });
-
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
 
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
-            SettingsInput::MetaLoaded(Ok(meta)) => {
-                self.game_versions = meta.game;
-                self.loader_versions = meta.loaders;
-                self.installer_version = Some(meta.installer);
-                self.refresh_mc_choices();
-                if self.selected_mc.is_none() {
-                    self.selected_mc = self.mc_choices.first().cloned();
-                }
-                if self.selected_loader.is_none() {
-                    self.selected_loader = self.loader_versions.first().cloned();
-                }
-                self.status_line = "Pick a version and press Install.".to_string();
-            }
-            SettingsInput::MetaLoaded(Err(e)) => {
-                self.status_line = format!("Could not load versions: {e}");
-            }
-            SettingsInput::McSelected(idx) => {
-                self.selected_mc = self.mc_choices.get(idx as usize).cloned();
-            }
-            SettingsInput::LoaderSelected(idx) => {
-                self.selected_loader = self.loader_versions.get(idx as usize).cloned();
-            }
-            SettingsInput::SnapshotsToggled(on) => {
-                self.ctx.state.borrow_mut().allow_snapshots = on;
-                let _ = self.ctx.save_state();
-                self.refresh_mc_choices();
-            }
+            SettingsInput::Reload => self.sync_eula_file(),
             SettingsInput::EulaToggled(on) => {
                 self.ctx.state.borrow_mut().eula_accepted = on;
                 let _ = self.ctx.save_state();
@@ -435,7 +327,7 @@ impl Component for SettingsPage {
                 let _ = self.ctx.save_state();
                 self.status_line = format!(
                     "Backups will be saved to {}",
-                    self.ctx.backup_dir().display()
+                    self.ctx.base_backup_dir().display()
                 );
                 let _ = sender.output(SettingsOutput::BackupDirChanged);
             }
@@ -444,7 +336,7 @@ impl Component for SettingsPage {
                     .title("Choose the backup folder")
                     .modal(true)
                     .build();
-                let start = self.ctx.backup_dir();
+                let start = self.ctx.base_backup_dir();
                 if start.is_dir() {
                     dialog.set_initial_folder(Some(&gio::File::for_path(&start)));
                 }
@@ -454,90 +346,6 @@ impl Component for SettingsPage {
                         s.input(SettingsInput::BackupDirEdited(path.display().to_string()));
                     }
                 });
-            }
-            SettingsInput::Install => {
-                let (Some(mc), Some(loader), Some(installer)) = (
-                    self.selected_mc.clone(),
-                    self.selected_loader.clone(),
-                    self.installer_version.clone(),
-                ) else {
-                    return;
-                };
-                self.installing = true;
-                self.status_line = "Installing…".to_string();
-                let ctx = self.ctx.clone();
-                let plan = InstallPlan {
-                    minecraft_version: mc,
-                    loader_version: loader,
-                    installer_version: installer,
-                    accept_eula: ctx.state.borrow().eula_accepted,
-                };
-                sender.command(move |out, shutdown| {
-                    shutdown
-                        .register(async move {
-                            // `std::fs::copy` truncates the destination in
-                            // place: overwriting server.jar / the launcher jar
-                            // while a JVM is lazily class-loading from them
-                            // corrupts the running server. Reinstall only
-                            // when it is stopped.
-                            if scope_active().await {
-                                let _ = out.send(SettingsInput::InstallFinished(Err(
-                                    "Stop the server before installing or reinstalling."
-                                        .to_string(),
-                                )));
-                                return;
-                            }
-                            let progress = {
-                                let out = out.clone();
-                                move |p: InstallProgress| {
-                                    let line = match p {
-                                        InstallProgress::Step(s) => s,
-                                        InstallProgress::Download {
-                                            name,
-                                            downloaded,
-                                            total,
-                                        } => match total {
-                                            Some(t) if t > 0 => format!(
-                                                "Downloading {name}: {}%",
-                                                downloaded * 100 / t
-                                            ),
-                                            _ => format!(
-                                                "Downloading {name}: {} KiB",
-                                                downloaded / 1024
-                                            ),
-                                        },
-                                    };
-                                    let _ = out.send(SettingsInput::InstallProgress(line));
-                                }
-                            };
-                            let result =
-                                install::install(&ctx.http, &ctx.paths, &plan, progress).await;
-                            let _ = out.send(SettingsInput::InstallFinished(
-                                result.map_err(|e| e.to_string()),
-                            ));
-                        })
-                        .drop_on_shutdown()
-                });
-            }
-            SettingsInput::InstallProgress(line) => {
-                self.status_line = line;
-            }
-            SettingsInput::InstallFinished(Ok(())) => {
-                self.installing = false;
-                self.status_line = "Server installed.".to_string();
-                {
-                    let mut st = self.ctx.state.borrow_mut();
-                    st.minecraft_version = self.selected_mc.clone();
-                    st.loader_version = self.selected_loader.clone();
-                    st.installer_version = self.installer_version.clone();
-                }
-                let _ = self.ctx.save_state();
-                let _ = sender.output(SettingsOutput::Installed);
-                let _ = sender.output(SettingsOutput::Changed);
-            }
-            SettingsInput::InstallFinished(Err(e)) => {
-                self.installing = false;
-                self.status_line = format!("Install failed: {e}");
             }
         }
     }
@@ -594,69 +402,22 @@ impl SettingsPage {
         cap
     }
 
-    fn refresh_mc_choices(&mut self) {
-        let snapshots = self.ctx.state.borrow().allow_snapshots;
-        self.mc_choices = self
-            .game_versions
-            .iter()
-            .filter(|v| snapshots || v.stable)
-            .map(|v| v.version.clone())
-            .collect();
-        if let Some(sel) = &self.selected_mc {
-            if !self.mc_choices.iter().any(|v| v == sel) {
-                self.selected_mc = self.mc_choices.first().cloned();
-            }
-        }
-    }
-
-    fn selected_index(&self, choices: &[String], selected: &Option<String>) -> u32 {
-        selected
-            .as_ref()
-            .and_then(|s| choices.iter().position(|c| c == s))
-            .unwrap_or(0) as u32
-    }
-
+    /// Write `eula.txt` into every world that has a server installed, so
+    /// accepting once covers them all.
     fn sync_eula_file(&self) {
-        let jar = self.ctx.paths.server_file(LAUNCHER_JAR);
-        if !jar.is_file() {
-            return;
-        }
         let accepted = self.ctx.state.borrow().eula_accepted;
         let body = format!(
             "# Managed by minecraft-server-manager\n# https://aka.ms/MinecraftEULA\neula={accepted}\n"
         );
-        let _ =
-            mcsm_core::util::write_atomic(&self.ctx.paths.server_file("eula.txt"), body.as_bytes());
+        let instances = self.ctx.state.borrow().instances.clone();
+        for inst in &instances {
+            let paths = self.ctx.paths_for(inst);
+            if paths.server_file(LAUNCHER_JAR).is_file() {
+                let _ =
+                    mcsm_core::util::write_atomic(&paths.server_file("eula.txt"), body.as_bytes());
+            }
+        }
     }
-}
-
-async fn load_meta(http: &Http) -> Result<Meta, String> {
-    let game = fabric::game_versions(http)
-        .await
-        .map_err(|e| e.to_string())?;
-    let loaders = fabric::loader_versions(http)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .filter(|l| l.stable)
-        .map(|l| l.version)
-        .collect();
-    let installer = fabric::latest_stable_installer(http)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(Meta {
-        game,
-        loaders,
-        installer,
-    })
-}
-
-fn string_list<S: AsRef<str>>(items: &[S]) -> gtk::StringList {
-    let list = gtk::StringList::new(&[]);
-    for item in items {
-        list.append(item.as_ref());
-    }
-    list
 }
 
 /// Expand a leading `~` / `~/` to `$HOME` so hand-typed paths behave.

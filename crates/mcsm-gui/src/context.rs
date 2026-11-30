@@ -6,7 +6,7 @@
 //! and a mutex would only add ceremony. Background work never touches this;
 //! it is handed owned copies of what it needs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -29,10 +29,14 @@ pub const MODRINTH_LOADER: &str = "fabric";
 
 #[derive(Clone)]
 pub struct Context {
-    pub paths: Paths,
+    /// The layout with `server` at the original instance; see [`Self::paths`].
+    base: Paths,
     pub http: Http,
     pub modrinth: Modrinth,
     pub state: Rc<RefCell<AppState>>,
+    /// The Dashboard sets this while a server runs or is being launched;
+    /// switching, creating from or deleting the running world is refused.
+    pub running: Rc<Cell<bool>>,
 }
 
 impl Context {
@@ -54,38 +58,84 @@ impl Context {
         Ok(Self {
             modrinth: Modrinth::new(http.clone()),
             http,
-            paths,
+            base: paths,
             state: Rc::new(RefCell::new(state)),
+            running: Rc::new(Cell::new(false)),
         })
+    }
+
+    /// Paths bound to the active instance. Re-read on every call, so a page
+    /// never keeps using a world the user switched away from.
+    pub fn paths(&self) -> Paths {
+        self.base.for_instance(self.state.borrow().active())
+    }
+
+    /// Paths bound to `instance`.
+    pub fn paths_for(&self, instance: &mcsm_core::Instance) -> Paths {
+        self.base.for_instance(instance)
+    }
+
+    /// A copy of the instance with `id`, if it still exists.
+    pub fn instance(&self, id: &str) -> Option<mcsm_core::Instance> {
+        self.state.borrow().instance(id).cloned()
+    }
+
+    /// Whether `id` is the world whose server is running (or starting). Only
+    /// the active world can run, so any other world is always free to edit.
+    pub fn world_running(&self, id: &str) -> bool {
+        self.running.get() && self.state.borrow().active_instance == id
+    }
+
+    /// Where `instance`'s backups go right now (its own subfolder).
+    pub fn backup_dir_for(&self, instance: &mcsm_core::Instance) -> PathBuf {
+        self.state
+            .borrow()
+            .resolve_backup_dir(&self.paths_for(instance))
+            .path
+    }
+
+    /// The manager's data layout, independent of any instance.
+    pub fn base_paths(&self) -> &Paths {
+        &self.base
     }
 
     /// Persist the current [`AppState`] to `state.toml`.
     pub fn save_state(&self) -> mcsm_core::Result<()> {
-        self.state.borrow().save(&self.paths.state_file)
+        self.state.borrow().save(&self.base.state_file)
     }
 
     /// The configured backup directory (no I/O — may not exist or be writable).
     pub fn backup_dir(&self) -> PathBuf {
-        self.state.borrow().backup_dir(&self.paths)
+        self.state.borrow().backup_dir(&self.paths())
+    }
+
+    /// The configured base backup folder, without any world's subfolder. This
+    /// is what Settings shows and edits: it is shared by every world.
+    pub fn base_backup_dir(&self) -> PathBuf {
+        self.state.borrow().backup_dir(&self.base)
     }
 
     /// The backup directory to actually use now, falling back to
     /// `<data>/backups` when the configured one is not writable.
     pub fn resolve_backup_dir(&self) -> mcsm_core::state::ResolvedBackupDir {
-        self.state.borrow().resolve_backup_dir(&self.paths)
+        self.state.borrow().resolve_backup_dir(&self.paths())
     }
 
     /// `(minecraft_version, loader_version)` if the server is installed.
     pub fn installed_versions(&self) -> Option<(String, String)> {
         let s = self.state.borrow();
-        Some((s.minecraft_version.clone()?, s.loader_version.clone()?))
+        let active = s.active();
+        Some((
+            active.minecraft_version.clone()?,
+            active.loader_version.clone()?,
+        ))
     }
 
     /// A launch configuration built from the current settings.
     pub fn server_config(&self) -> ServerConfig {
         let s = self.state.borrow();
         ServerConfig {
-            server_dir: self.paths.server.clone(),
+            server_dir: self.paths().server,
             java: s.java_command(),
             jvm_args: s.jvm_args(),
             launcher_jar: LAUNCHER_JAR.to_string(),

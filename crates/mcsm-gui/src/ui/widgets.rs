@@ -88,6 +88,90 @@ pub fn arm_or_confirm(pending: &mut Option<String>, file_name: &str) -> bool {
     }
 }
 
+/// One line describing a world: version, enabled mods, game mode.
+pub fn world_summary(ctx: &crate::context::Context, inst: &mcsm_core::Instance) -> String {
+    let paths = ctx.paths_for(inst);
+    let mods = std::fs::read_dir(&paths.mods)
+        .map(|d| {
+            d.flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".jar"))
+                .count()
+        })
+        .unwrap_or(0);
+    let props = std::fs::read_to_string(paths.server_file("server.properties"))
+        .map(|t| mcsm_core::properties::Properties::parse(&t))
+        .unwrap_or_else(|_| mcsm_core::properties::Properties::parse(""));
+    let mut sub = format!("{} · {mods} mod(s) enabled", inst.version_label());
+    if props.get_bool("hardcore") == Some(true) {
+        sub.push_str(" · hardcore");
+    } else if let Some(mode) = props.get("gamemode") {
+        sub.push_str(&format!(" · {mode}"));
+    }
+    sub
+}
+
+/// The first screen of every per-world page: one row per world; activating a
+/// row calls `on_pick` with its id.
+pub fn world_list_group(
+    ctx: &crate::context::Context,
+    title: &str,
+    description: &str,
+    on_pick: impl Fn(String) + 'static,
+) -> adw::PreferencesGroup {
+    use adw::prelude::*;
+    let on_pick = std::rc::Rc::new(on_pick);
+    let group = adw::PreferencesGroup::new();
+    group.set_title(title);
+    group.set_description(Some(description));
+    let st = ctx.state.borrow();
+    for inst in &st.instances {
+        let row = adw::ActionRow::new();
+        row.set_title(&glib_escape(&inst.name));
+        row.set_subtitle(&glib_escape(&world_summary(ctx, inst)));
+        row.set_activatable(true);
+        if ctx.world_running(&inst.id) {
+            let tag = gtk::Label::new(Some("Running"));
+            tag.add_css_class("accent");
+            row.add_suffix(&tag);
+        }
+        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        let pick = on_pick.clone();
+        let id = inst.id.clone();
+        row.connect_activated(move |_| pick(id.clone()));
+        group.add(&row);
+    }
+    group
+}
+
+/// The heading of a per-world page once a world is chosen, with a button
+/// back to the list.
+pub fn world_header(
+    ctx: &crate::context::Context,
+    inst: &mcsm_core::Instance,
+    what: &str,
+    on_back: impl Fn() + 'static,
+) -> adw::PreferencesGroup {
+    use adw::prelude::*;
+    let group = adw::PreferencesGroup::new();
+    group.set_title(&glib_escape(&format!("{} — {what}", inst.name)));
+    let mut sub = world_summary(ctx, inst);
+    if ctx.world_running(&inst.id) {
+        sub.push_str(" · running");
+    }
+    group.set_description(Some(&glib_escape(&sub)));
+    let back = gtk::Button::new();
+    back.set_child(Some(
+        &adw::ButtonContent::builder()
+            .icon_name("go-previous-symbolic")
+            .label("All worlds")
+            .build(),
+    ));
+    back.add_css_class("flat");
+    back.connect_clicked(move |_| on_back());
+    group.set_header_suffix(Some(&back));
+    group
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

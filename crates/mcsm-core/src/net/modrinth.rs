@@ -157,6 +157,22 @@ pub struct Version {
     #[serde(default)]
     pub dependencies: Vec<Dependency>,
     pub files: Vec<VersionFile>,
+    /// `release`, `beta` or `alpha`.
+    #[serde(default)]
+    pub version_type: String,
+    /// Where the version runs, e.g. `client_only`, `server_only`,
+    /// `client_and_server`; absent on older API responses.
+    #[serde(default)]
+    pub environment: Option<String>,
+}
+
+impl Version {
+    /// Modrinth says this build only runs on the client; loading it on a
+    /// dedicated server crashes at startup.
+    #[must_use]
+    pub fn client_only(&self) -> bool {
+        self.environment.as_deref() == Some("client_only")
+    }
 }
 
 impl Version {
@@ -394,6 +410,26 @@ impl Modrinth {
         self.http.get_json(SERVICE, &urlencode_query(&url)).await
     }
 
+    /// Identify local jars by SHA-512: returns `hash -> Version` for the ones
+    /// Modrinth recognises (`POST /v2/version_files`). Used to learn the
+    /// installed build's publish date and project, so updates never go
+    /// backwards and dependencies already present are not installed twice.
+    pub async fn versions_by_hash(
+        &self,
+        sha512_hashes: &[String],
+    ) -> Result<HashMap<String, Version>> {
+        if sha512_hashes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let body = HashLookup {
+            hashes: sha512_hashes,
+            algorithm: "sha512",
+        };
+        self.http
+            .post_json(SERVICE, &format!("{BASE}/version_files"), &body)
+            .await
+    }
+
     /// For each hash, the latest version compatible with `mc` + `loader`
     /// (Modrinth's bulk update endpoint). Absent from the map means up to date
     /// or unknown.
@@ -402,6 +438,7 @@ impl Modrinth {
         sha512_hashes: &[String],
         mc: &str,
         loader: &str,
+        version_types: &[&str],
     ) -> Result<HashMap<String, Version>> {
         if sha512_hashes.is_empty() {
             return Ok(HashMap::new());
@@ -411,6 +448,7 @@ impl Modrinth {
             algorithm: "sha512",
             loaders: [loader],
             game_versions: [mc],
+            version_types,
         };
         self.http
             .post_json(SERVICE, &format!("{BASE}/version_files/update"), &body)
@@ -434,11 +472,18 @@ impl VersionResolver for Modrinth {
 }
 
 #[derive(Serialize)]
+struct HashLookup<'a> {
+    hashes: &'a [String],
+    algorithm: &'a str,
+}
+
+#[derive(Serialize)]
 struct UpdateLookup<'a> {
     hashes: &'a [String],
     algorithm: &'a str,
     loaders: [&'a str; 1],
     game_versions: [&'a str; 1],
+    version_types: &'a [&'a str],
 }
 
 /// Encode only the part of `url` after the first `?`, leaving the path intact.
@@ -482,6 +527,8 @@ mod tests {
                 primary: true,
                 size: 1,
             }],
+            version_type: "release".into(),
+            environment: None,
         }
     }
 

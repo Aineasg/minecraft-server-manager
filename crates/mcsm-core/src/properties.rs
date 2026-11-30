@@ -189,6 +189,11 @@ impl Properties {
     }
 
     /// Remove `key` entirely (its line disappears). Returns whether it existed.
+    /// Convenience for boolean values.
+    pub fn set_bool(&mut self, key: &str, value: bool) {
+        self.set(key, if value { "true" } else { "false" });
+    }
+
     pub fn remove(&mut self, key: &str) -> bool {
         let before = self.lines.len();
         self.lines
