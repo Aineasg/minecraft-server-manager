@@ -133,6 +133,10 @@ pub enum WorldsInput {
     CancelPreview,
     ApplyVersion,
     ApplyDone(String, Preview, String, Result<ChangeReport, String>),
+    /// Open the warning for this world's no-cheat lock.
+    AskLock(String),
+    /// The warning was confirmed.
+    LockConfirmed(String),
 }
 
 #[derive(Debug)]
@@ -401,6 +405,39 @@ impl Component for WorldsPage {
                 self.rebuild(&sender);
             }
             WorldsInput::ApplyVersion => self.apply_version(&sender),
+            WorldsInput::AskLock(id) => self.ask_lock(id, &sender),
+            WorldsInput::LockConfirmed(id) => {
+                let Some(inst) = self.ctx.instance(&id) else {
+                    return;
+                };
+                if self.ctx.world_running(&id) {
+                    self.status = "Stop this world's server first, then turn the lock on.".into();
+                    return;
+                }
+                let since = mcsm_core::util::local_timestamp();
+                match mcsm_core::ops::cheat_lock::lock(&self.ctx.paths_for(&inst), &since) {
+                    Ok(lock) => {
+                        if let Some(i) = self
+                            .ctx
+                            .state
+                            .borrow_mut()
+                            .instances
+                            .iter_mut()
+                            .find(|i| i.id == id)
+                        {
+                            i.cheat_lock = Some(lock);
+                        }
+                        self.save();
+                        self.status = format!(
+                            "“{}” now has the no-cheat lock. Operators and cheat commands are blocked for good.",
+                            inst.name
+                        );
+                        let _ = sender.output(WorldsOutput::Changed);
+                    }
+                    Err(e) => self.status = format!("The lock could not be set: {e}"),
+                }
+                self.rebuild(&sender);
+            }
             WorldsInput::ApplyDone(id, preview, installer, result) => {
                 self.busy = false;
                 match result {
@@ -492,6 +529,38 @@ impl WorldsPage {
         out
     }
 
+    fn ask_lock(&mut self, id: String, sender: &ComponentSender<Self>) {
+        let Some(inst) = self.ctx.instance(&id) else {
+            return;
+        };
+        if self.ctx.world_running(&id) {
+            self.status = "Stop this world's server first, then turn the lock on.".into();
+            return;
+        }
+        let dialog = adw::AlertDialog::new(
+            Some(&format!("Block operator permissions in “{}”?", inst.name)),
+            Some(LOCK_WARNING),
+        );
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("lock", "Block forever");
+        dialog.set_response_appearance("lock", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        dialog.set_response_enabled("lock", false);
+        let understood =
+            gtk::CheckButton::with_label("I understand this cannot be undone in the app");
+        let d = dialog.clone();
+        understood.connect_toggled(move |c| d.set_response_enabled("lock", c.is_active()));
+        dialog.set_extra_child(Some(&understood));
+        let s = sender.clone();
+        dialog.connect_response(None, move |_, response| {
+            if response == "lock" {
+                s.input(WorldsInput::LockConfirmed(id.clone()));
+            }
+        });
+        dialog.present(Some(&self.page));
+    }
+
     fn delete(&mut self, id: String, sender: &ComponentSender<Self>) {
         let Some(inst) = self.ctx.instance(&id) else {
             return;
@@ -548,6 +617,10 @@ impl WorldsPage {
             }
             inst.mod_updates = src.mod_updates.clone();
             inst.mod_updates.last_rollback = None;
+            // A copy of a locked map is the same game: it stays locked.
+            if self.form.copy_world {
+                inst.cheat_lock = self.ctx.cheat_lock(src);
+            }
         }
 
         // The version: the one picked, else the template's.
@@ -640,6 +713,13 @@ impl WorldsPage {
                     if let Err(e) = created {
                         let _ = out.send(WorldsInput::CreateDone(inst, false, Err(e.to_string())));
                         return;
+                    }
+                    if let Some(lock) = &inst.cheat_lock {
+                        if let Err(e) = mcsm_core::ops::cheat_lock::enforce(&paths, lock) {
+                            let _ =
+                                out.send(WorldsInput::CreateDone(inst, true, Err(e.to_string())));
+                            return;
+                        }
                     }
                     let result = match install {
                         None => Ok(inst.java_min),
@@ -1025,6 +1105,42 @@ impl WorldsPage {
         }
         self.push(group);
 
+        // No-cheat lock.
+        let group = adw::PreferencesGroup::new();
+        group.set_title("No-cheat lock");
+        let row = adw::ActionRow::new();
+        match self.ctx.cheat_lock(inst) {
+            Some(lock) => {
+                row.set_title("Operator permissions are blocked for good");
+                row.set_subtitle(&format!(
+                    "Since {}. No operators, no game-changing console commands, game mode and \
+                     difficulty frozen. Checked again before every start.",
+                    lock.since.replace('_', " ")
+                ));
+                row.add_prefix(&gtk::Image::from_icon_name("changes-prevent-symbolic"));
+            }
+            None => {
+                row.set_title("Block operator permissions");
+                row.set_subtitle(
+                    "For when you know you would cheat once things get hard. One click, and it \
+                     can never be turned off in the app.",
+                );
+                let b = gtk::Button::with_label("Block…");
+                b.add_css_class("destructive-action");
+                b.set_valign(gtk::Align::Center);
+                b.set_sensitive(!self.busy && !running);
+                if running {
+                    row.set_subtitle("Stop this world's server first");
+                }
+                let s = sender.clone();
+                let id = inst.id.clone();
+                b.connect_clicked(move |_| s.input(WorldsInput::AskLock(id.clone())));
+                row.add_suffix(&b);
+            }
+        }
+        group.add(&row);
+        self.push(group);
+
         // Delete.
         if !inst.is_original() {
             let group = adw::PreferencesGroup::new();
@@ -1205,3 +1321,18 @@ fn enable_search(row: &adw::ComboRow) {
     )));
     row.set_enable_search(true);
 }
+
+const LOCK_WARNING: &str = "Once this is on, nobody in this world can use operator powers — not \
+you, not anyone — and it cannot be turned off in this app.
+
+Blocked for good:
+• Operators: everyone is removed, and nobody can be made an operator again.
+• Console commands that change the game: /give, /gamemode, /tp, /time, /weather, /effect, \
+/enchant, /xp, /gamerule, /difficulty, /summon, /kill, /locate, /seed, /execute and every other \
+command except chat, list, kick, ban, whitelist, save and stop.
+• Changing game mode, difficulty, hardcore, the seed, or which map loads.
+• Remote consoles (RCON and the server management API).
+
+Still allowed: mods, backups, whitelist and bans, and every other setting.
+A copy of this world's map stays locked. Hand edits of the server files are undone before \
+every start.";

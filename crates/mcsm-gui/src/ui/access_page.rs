@@ -276,6 +276,17 @@ impl AccessPage {
 
     /// Check whether the server is running, then route the action accordingly.
     fn dispatch(&mut self, action: AccessAction, sender: &ComponentSender<Self>) {
+        if matches!(action, AccessAction::AddOp(_)) {
+            let locked = self
+                .selected
+                .as_ref()
+                .and_then(|id| self.ctx.instance(id))
+                .is_some_and(|inst| self.ctx.cheat_lock(&inst).is_some());
+            if locked {
+                self.status = "This world has the no-cheat lock: it cannot have operators.".into();
+                return;
+            }
+        }
         if let AccessAction::AddIpBan(ip) = &action {
             if let Err(e) = parse_ip(ip) {
                 self.status = e.to_string();
@@ -453,14 +464,29 @@ impl AccessPage {
             .iter()
             .map(|o| (o.name.clone(), o.uuid.clone()))
             .collect();
+        let locked = self.ctx.cheat_lock(&inst).is_some();
         self.add_group(
             sender,
-            "Operators (ops.json)",
+            if locked {
+                "Operators — blocked by the no-cheat lock"
+            } else {
+                "Operators (ops.json)"
+            },
             AccessFile::Ops,
             &ops_rows,
             "Player name",
             AccessInput::AddOp as fn(String) -> AccessInput,
         );
+        if locked {
+            // The Operators group was the last one added: no adding there.
+            if let Some(g) = self.groups.last() {
+                g.set_description(Some(
+                    "This world can have no operators, so nobody can use /give, /gamemode and \
+                     other operator commands.",
+                ));
+                g.set_sensitive(false);
+            }
+        }
 
         let wl_rows: Vec<(String, String)> = self
             .whitelist

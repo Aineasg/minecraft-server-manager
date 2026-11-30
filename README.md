@@ -78,6 +78,13 @@ Just want to try it without installing anything? `cargo run --release -p mcsm-gu
   and turns off the ones that have none; going to an older version starts a
   fresh map and keeps the old one. The Dashboard picks which world Start runs.
   No more deleting a world to try a different modpack.
+- **No-cheat lock** — a one-time, one-way switch per world for when you know
+  you'd reach for `/give` once things get hard. After a clear warning it removes
+  every operator and blocks making new ones, lets only chat, list, kick, ban,
+  whitelist, save and stop through the console, freezes game mode, difficulty,
+  hardcore, the seed and the map, and turns off RCON and the management API.
+  Hand edits are undone before every start, and a copy of a locked map stays
+  locked. It cannot be turned off in the app.
 - **Every per-world page** (Mods, Properties, Player access, Backups, Cloud)
   opens on the list of worlds; click one to manage just that world.
 - **Mods** — search Modrinth for server-side Fabric mods that match your version,

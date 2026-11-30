@@ -28,6 +28,9 @@ pub struct PropertiesPage {
     world_level: String,
     /// The server is running, so `level.dat` must not be touched.
     world_locked: bool,
+    /// The world has the no-cheat lock: its game-mode, difficulty and remote
+    /// console settings are read-only here.
+    cheat_locked: bool,
     /// Rows in the "World (level.dat)" group, so their sensitivity can be
     /// toggled when the server's running state is learned asynchronously.
     world_rows: Vec<gtk::Widget>,
@@ -100,6 +103,7 @@ impl Component for PropertiesPage {
             world: None,
             world_level: "world".to_string(),
             world_locked: true, // assume locked until the async check says otherwise
+            cheat_locked: false,
             world_rows: Vec::new(),
             page: page.clone(),
             groups: Vec::new(),
@@ -148,6 +152,7 @@ impl Component for PropertiesPage {
                 self.mutate_world(|w| w.difficulty_locked = on);
             }
             PropertiesInput::WorldLocked(locked) => {
+                let locked = locked || self.cheat_locked;
                 self.world_locked = locked;
                 for row in &self.world_rows {
                     row.set_sensitive(!locked);
@@ -202,7 +207,14 @@ impl PropertiesPage {
             s.input(PropertiesInput::Back)
         });
         self.page.add(&header);
-        self.groups.push(header);
+        self.groups.push(header.clone());
+        self.cheat_locked = self.ctx.cheat_lock(&inst).is_some();
+        if self.cheat_locked {
+            header.set_description(Some(
+                "No-cheat lock: game mode, difficulty, hardcore, the map and remote consoles are \
+                 frozen. Everything else can still be changed.",
+            ));
+        }
 
         // World settings from level.dat (hardcore etc.), if the world exists.
         self.world_level = backup::level_name(&self.paths());
@@ -367,6 +379,7 @@ impl PropertiesPage {
                             if r.is_active() { "true" } else { "false" }.to_string(),
                         ));
                     });
+                    self.guard(def.key, &row);
                     group.add(&row);
                 }
                 FieldKind::Int { min, max } => {
@@ -390,6 +403,7 @@ impl PropertiesPage {
                             (r.value().round() as i64).to_string(),
                         ));
                     });
+                    self.guard(def.key, &row);
                     group.add(&row);
                 }
                 FieldKind::Choice(options) => {
@@ -412,6 +426,7 @@ impl PropertiesPage {
                             s.input(PropertiesInput::Set(key.clone(), v.clone()));
                         }
                     });
+                    self.guard(def.key, &row);
                     group.add(&row);
                 }
                 FieldKind::Text => {
@@ -422,6 +437,7 @@ impl PropertiesPage {
                     row.connect_changed(move |r| {
                         s.input(PropertiesInput::Set(key.clone(), r.text().to_string()));
                     });
+                    self.guard(def.key, &row);
                     group.add(&row);
                 }
             }
@@ -452,6 +468,7 @@ impl PropertiesPage {
             let row = adw::EntryRow::new();
             row.set_title(&key);
             row.set_text(&value);
+            self.guard(&key, &row);
             let s = sender.clone();
             let k = key.clone();
             row.connect_changed(move |r| {
@@ -460,5 +477,13 @@ impl PropertiesPage {
             group.add(&row);
         }
         Some(group)
+    }
+
+    /// Make a row read-only when the no-cheat lock freezes its key.
+    fn guard(&self, key: &str, row: &impl IsA<gtk::Widget>) {
+        if self.cheat_locked && mcsm_core::ops::cheat_lock::is_locked_key(key) {
+            row.set_sensitive(false);
+            row.set_tooltip_text(Some("Frozen by this world's no-cheat lock"));
+        }
     }
 }

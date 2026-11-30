@@ -107,6 +107,9 @@ pub fn world_summary(ctx: &crate::context::Context, inst: &mcsm_core::Instance) 
     } else if let Some(mode) = props.get("gamemode") {
         sub.push_str(&format!(" · {mode}"));
     }
+    if ctx.cheat_lock(inst).is_some() {
+        sub.push_str(" · no-cheat lock");
+    }
     sub
 }
 

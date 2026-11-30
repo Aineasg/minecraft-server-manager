@@ -39,6 +39,8 @@ pub struct Instance {
     pub installer_version: Option<String>,
     /// Minimum Java major version for `minecraft_version`, from Mojang.
     pub java_min: Option<u32>,
+    /// Set once, never cleared by the app: see [`crate::ops::cheat_lock`].
+    pub cheat_lock: Option<crate::ops::cheat_lock::CheatLock>,
     pub mod_updates: ModUpdatePolicy,
 }
 
@@ -60,6 +62,7 @@ impl Instance {
             loader_version: None,
             installer_version: None,
             java_min: None,
+            cheat_lock: None,
             mod_updates: ModUpdatePolicy::default(),
         }
     }

@@ -517,6 +517,9 @@ impl DashboardPage {
             }
             DashboardInput::SendCommand(line) => {
                 self.append(&format!("> {line}\n"));
+                if self.refuse_locked_command(&line) {
+                    return;
+                }
                 self.send_control(Control::Console(line));
             }
             DashboardInput::ClearConsole => {
@@ -562,6 +565,9 @@ impl DashboardPage {
             DashboardInput::RunCommand(cmd) => {
                 if self.control.is_some() {
                     self.append(&format!("> {cmd}\n"));
+                    if self.refuse_locked_command(&cmd) {
+                        return;
+                    }
                     self.send_control(Control::Console(cmd));
                 } else {
                     self.append(&format!(
@@ -764,7 +770,41 @@ impl DashboardPage {
     fn launch(&mut self, sender: &ComponentSender<Self>) {
         self.launching = false;
         self.stopping = false;
+        // A locked world's files are put back in line before every start, so
+        // hand edits of ops.json or server.properties never take effect.
+        let active = self.ctx.state.borrow().active().clone();
+        if let Some(lock) = self.ctx.cheat_lock(&active) {
+            match mcsm_core::ops::cheat_lock::enforce(&self.ctx.paths(), &lock) {
+                Ok(undone) => {
+                    for line in undone {
+                        self.append(&format!("[manager] No-cheat lock: {line}.\n"));
+                    }
+                }
+                Err(e) => {
+                    self.append(&format!(
+                        "[manager] Not starting: the no-cheat lock could not be applied ({e}).\n"
+                    ));
+                    return;
+                }
+            }
+        }
         self.spawn_supervisor(self.ctx.server_config(), sender);
+    }
+
+    /// `true` (and a console note) when the active world is locked and `line`
+    /// is not one of the harmless commands.
+    fn refuse_locked_command(&self, line: &str) -> bool {
+        let active = self.ctx.state.borrow().active().clone();
+        if self.ctx.cheat_lock(&active).is_none()
+            || mcsm_core::ops::cheat_lock::command_allowed(line)
+        {
+            return false;
+        }
+        self.append(
+            "[manager] Blocked: this world has the no-cheat lock. Only chat, list, kick, ban, \
+             whitelist, save and stop commands can be sent.\n",
+        );
+        true
     }
 
     /// The "update mods before start" work for the active world, or `None`

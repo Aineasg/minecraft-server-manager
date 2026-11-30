@@ -80,6 +80,18 @@ impl Context {
         self.state.borrow().instance(id).cloned()
     }
 
+    /// The no-cheat lock in force for `instance` (from `state.toml` or the
+    /// marker in its folder).
+    pub fn cheat_lock(
+        &self,
+        instance: &mcsm_core::Instance,
+    ) -> Option<mcsm_core::ops::cheat_lock::CheatLock> {
+        mcsm_core::ops::cheat_lock::effective(
+            instance.cheat_lock.as_ref(),
+            &self.paths_for(instance),
+        )
+    }
+
     /// Whether `id` is the world whose server is running (or starting). Only
     /// the active world can run, so any other world is always free to edit.
     pub fn world_running(&self, id: &str) -> bool {

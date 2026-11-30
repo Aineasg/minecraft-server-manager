@@ -2,6 +2,7 @@
 //! mods, taking and restoring backups, and running the server process.
 
 pub mod backup;
+pub mod cheat_lock;
 pub mod cloud;
 pub mod install;
 pub mod instance;

@@ -116,6 +116,16 @@ older version with an existing map renames the map folders to
 `<level>-<old version>` by default so a fresh one is generated. A new world on
 a different version than its template runs the same path without the backup.
 
+**No-cheat lock** (`ops::cheat_lock`). One-way per world. Recorded in the
+instance *and* in `<server>/no-cheat-lock.json`; either keeps it on. Setting it
+snapshots the `server.properties` keys that decide game mode, difficulty,
+hardcore and the map (`FROZEN_KEYS`), forces `enable-rcon` and
+`management-server-enabled` off, and empties `ops.json`. `enforce` re-applies
+all of that before every start, so hand edits never take effect. The console
+(typed commands and those the Player access page sends) passes only
+`ALLOWED_COMMANDS` — an allow-list, so commands added by mods are refused too.
+Copying a locked world *with its map* copies the lock. Mods are out of scope.
+
 One server runs at a time, under the same scope unit as before; switching,
 deleting and copying a running world are refused. A new instance is assembled
 in `instances/.<id>.partial` and renamed into place only when every copy
