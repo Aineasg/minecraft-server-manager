@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        # mcsm-gui needs libadwaita >= 1.5 (adw feature "v1_5"). ubuntu-latest
+        # (24.04) ships 1.5.x; if a future runner image lags, pin an older
+        # image or drop the feature rather than chasing a version-feature error.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev libssl-dev pkg-config zstd
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      # Fails the build on any RustSec advisory against Cargo.lock.
+      - name: Audit dependencies
+        run: |
+          cargo install --locked cargo-audit
+          cargo audit
