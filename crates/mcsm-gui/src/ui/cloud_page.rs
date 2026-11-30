@@ -216,6 +216,13 @@ impl Component for CloudPage {
     ) -> ComponentParts<Self> {
         let page = adw::PreferencesPage::new();
         let cp = CloudPaths::new(&ctx.paths);
+        match cloud::discard_interrupted_sign_in(&cp) {
+            Ok(0) => {}
+            Ok(n) => {
+                tracing::warn!("removed {n} config file(s) left by an interrupted MEGA sign-in")
+            }
+            Err(e) => tracing::warn!("could not clean up an interrupted MEGA sign-in: {e}"),
+        }
 
         let signin_group = adw::PreferencesGroup::new();
         signin_group.set_title("Sign in to MEGA");

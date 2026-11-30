@@ -110,6 +110,10 @@ Just want to try it without installing anything? `cargo run --release -p mcsm-gu
 - **🔒 Security and reliability.**
   - Dependencies updated (zip 9, tokio, rustls), clearing 8 RustSec advisories.
     CI now runs `cargo audit`.
+  - The MEGA session is better protected: it never appears in the Files page,
+    its config is written atomically (never through a symlink), and a sign-in
+    interrupted by a crash never leaves your password behind.
+  - `url` and `rustix` updated for two newer RustSec advisories.
   - Backups, mods, install and cloud handle untrusted input more strictly.
   - Fixed a pipe stall and the order in which old backups are pruned.
 - **🛠️ Smoother day to day.**

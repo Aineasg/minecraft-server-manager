@@ -540,31 +540,55 @@ pub fn signed_in(cp: &CloudPaths) -> bool {
     cp.config.is_file()
 }
 
-/// Write the config `0600`, from the first byte.
+/// Write the config `0600` from the first byte, through a fresh temp file
+/// renamed over it: `create_new` refuses a planted symlink (so the session is
+/// never written through one), and a crash mid-write leaves the old config
+/// whole instead of half a new one. Not `util::write_atomic`, which creates
+/// with default permissions.
 fn write_config(cp: &CloudPaths, text: &str) -> Result<()> {
     use std::io::Write as _;
 
+    let tmp = config_tmp(cp);
+    let _ = std::fs::remove_file(&tmp);
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    let mut file = opts
-        .open(&cp.config)
-        .map_err(|e| Error::io(&cp.config, e))?;
-    file.write_all(text.as_bytes())
-        .map_err(|e| Error::io(&cp.config, e))?;
-    file.sync_all().map_err(|e| Error::io(&cp.config, e))?;
-    // `mode` only applies on creation; an existing file keeps its bits.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&cp.config, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| Error::io(&cp.config, e))?;
+    let written = opts.open(&tmp).and_then(|mut file| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &cp.config)
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::io(&cp.config, e));
     }
     Ok(())
+}
+
+fn config_tmp(cp: &CloudPaths) -> PathBuf {
+    cp.dir.join("rclone.conf.tmp")
+}
+
+/// Remove any config a sign-in left behind when it was killed halfway (app
+/// crash, power loss): one that still holds `pass` or `2fa`. `rclone obscure`
+/// is reversible, so the password must never outlive the login. Run before
+/// anything else touches the cloud folder; returns how many files went.
+pub fn discard_interrupted_sign_in(cp: &CloudPaths) -> Result<usize> {
+    let mut removed = 0;
+    for path in [cp.config.clone(), config_tmp(cp)] {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if config_value(&text, "pass").is_some() || config_value(&text, "2fa").is_some() {
+            std::fs::remove_file(&path).map_err(|e| Error::io(&path, e))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// Log in once with email + password (+ 2FA code), let rclone store the
@@ -1294,6 +1318,51 @@ esac
         assert!(sign_in(&cp, "a@b\ntype = local", "x", None).await.is_err());
         assert!(sign_in(&cp, "a@b", "x", Some("123\n[evil]")).await.is_err());
         assert!(!cp.config.exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_interrupted_sign_in_is_discarded_and_a_session_kept() {
+        let (root, cp, _) = fake_setup("interrupted");
+        ensure_dirs(&cp).unwrap();
+        std::fs::write(&cp.config, login_config("me@example.com", "OBS", None)).unwrap();
+        std::fs::write(config_tmp(&cp), "[mega]\n2fa = 123456\n").unwrap();
+        assert_eq!(discard_interrupted_sign_in(&cp).unwrap(), 2);
+        assert!(!cp.config.exists() && !config_tmp(&cp).exists());
+
+        let session = "[mega]\ntype = mega\nuser = me@example.com\nsession_id = SESS\n";
+        write_config(&cp, session).unwrap();
+        assert_eq!(discard_interrupted_sign_in(&cp).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&cp.config).unwrap(), session);
+        let (empty_root, empty_cp, _) = fake_setup("none");
+        assert_eq!(discard_interrupted_sign_in(&empty_cp).unwrap(), 0);
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&empty_root).ok();
+    }
+
+    #[test]
+    fn the_config_is_never_written_through_a_symlink_or_left_loose() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let (root, cp, _) = fake_setup("symlink");
+        ensure_dirs(&cp).unwrap();
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, "orig").unwrap();
+        symlink(&outside, &cp.config).unwrap();
+        symlink(&outside, config_tmp(&cp)).unwrap();
+
+        write_config(&cp, "secret\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "orig");
+        assert!(!std::fs::symlink_metadata(&cp.config)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&cp.config).unwrap(), "secret\n");
+        assert_eq!(mode_of(&cp.config), 0o600);
+        assert!(!config_tmp(&cp).exists());
+
+        std::fs::set_permissions(&cp.config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_config(&cp, "again\n").unwrap();
+        assert_eq!(mode_of(&cp.config), 0o600);
         std::fs::remove_dir_all(&root).ok();
     }
 

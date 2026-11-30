@@ -174,7 +174,7 @@ impl Component for FilesPage {
 
 impl FilesPage {
     fn rescan(&mut self) {
-        self.files = walk(&self.ctx.paths.data, 5, &self.bulk_world_dirs());
+        self.files = editable_files(&self.ctx.paths, &self.bulk_world_dirs());
         self.status = format!("{} file(s) under data/", self.files.len());
     }
 
@@ -267,6 +267,15 @@ impl FilesPage {
     }
 }
 
+/// What the page lists: `data/` minus generated world data and `cloud/`, whose
+/// `rclone.conf` holds the MEGA session token — never shown on screen or
+/// editable here.
+fn editable_files(paths: &mcsm_core::Paths, bulk_world_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut prune = bulk_world_dirs.to_vec();
+    prune.push(paths.cloud.clone());
+    walk(&paths.data, 5, &prune)
+}
+
 /// Depth-limited recursive file list, skipping the pre-restore stashes, obvious
 /// noise, and any directory in `prune` (generated world data — see
 /// [`FilesPage::bulk_world_dirs`]).
@@ -340,6 +349,31 @@ mod tests {
         );
         assert!(names.iter().any(|n| n.ends_with("level.dat")));
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_cloud_session_is_never_listed() {
+        let root = std::env::temp_dir().join(format!(
+            "mcsm-files-cloud-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = mcsm_core::Paths::with_root(&root);
+        std::fs::create_dir_all(&paths.cloud).unwrap();
+        std::fs::create_dir_all(&paths.server).unwrap();
+        std::fs::write(paths.cloud.join("rclone.conf"), "session_id = SESS\n").unwrap();
+        std::fs::write(paths.server.join("eula.txt"), "eula=true\n").unwrap();
+
+        let found = editable_files(&paths, &[]);
+        assert!(
+            !found.iter().any(|p| p.starts_with(&paths.cloud)),
+            "cloud/ must not be listed: {found:?}"
+        );
+        assert!(found.iter().any(|p| p.ends_with("eula.txt")), "{found:?}");
         std::fs::remove_dir_all(&root).ok();
     }
 }
