@@ -10,7 +10,7 @@
 //! undone from the Backups page.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::net::modrinth::{Modrinth, Version};
@@ -157,13 +157,32 @@ pub fn set_map_aside(paths: &Paths, level: &str, tag: &str) -> Result<Option<Str
         stem = format!("{level}-{safe_tag}-{n}");
         n += 1;
     }
+    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
     for dir in &dirs {
         let suffix = dir.strip_prefix(level).unwrap_or("");
         let from = paths.server.join(dir);
         let to = paths.server.join(format!("{stem}{suffix}"));
-        std::fs::rename(&from, &to).map_err(|e| Error::io(&to, e))?;
+        if let Err(e) = std::fs::rename(&from, &to) {
+            // All or nothing: a half-moved map (new overworld, old nether)
+            // is worse than either.
+            for (f, t) in done.iter().rev() {
+                let _ = std::fs::rename(t, f);
+            }
+            return Err(Error::io(&to, e));
+        }
+        done.push((from, to));
     }
     Ok(Some(stem))
+}
+
+/// Undo [`set_map_aside`]: rename `<moved>…` back to `<level>…`.
+pub fn restore_map(paths: &Paths, level: &str, moved: &str) -> Result<()> {
+    for dir in backup::world_dirs(&paths.server, moved) {
+        let suffix = dir.strip_prefix(moved).unwrap_or("");
+        let to = paths.server.join(format!("{level}{suffix}"));
+        std::fs::rename(paths.server.join(&dir), &to).map_err(|e| Error::io(&to, e))?;
+    }
+    Ok(())
 }
 
 /// Outcome of [`change_version`].
@@ -188,6 +207,9 @@ impl ChangeReport {
                 " Disabled {} mod(s) with no build.",
                 self.disabled.len()
             ));
+        }
+        for (what, why) in &self.mods.failed {
+            s.push_str(&format!(" Problem with {what}: {why}."));
         }
         if let Some(old) = &self.map_moved_to {
             s.push_str(&format!(
@@ -254,7 +276,14 @@ pub async fn change_version(
         );
     }
 
-    report.java_min = install::install(http, paths, &change.plan, |p| {
+    // The map is set aside before anything is installed: if that fails,
+    // nothing has changed yet and the error can simply be returned.
+    if change.fresh_map {
+        let tag = change.from.as_deref().unwrap_or("old");
+        report.map_moved_to = set_map_aside(paths, &level, tag)?;
+    }
+
+    let installed_server = install::install(http, paths, &change.plan, |p| {
         progress(match p {
             InstallProgress::Step(s) => s,
             InstallProgress::Download {
@@ -267,10 +296,32 @@ pub async fn change_version(
             },
         });
     })
-    .await?;
+    .await;
+    report.java_min = match installed_server {
+        Ok(java) => java,
+        Err(e) => {
+            // Nothing else changed: bring the map back and report the failure.
+            if let Some(moved) = &report.map_moved_to {
+                restore_map(paths, &level, moved)?;
+            }
+            return Err(e);
+        }
+    };
 
+    // From here on the new server is installed, so the world *is* on the new
+    // version: later problems are reported in the result, never returned as
+    // an error that would leave the recorded version wrong.
     progress("Moving mods to the new version…".into());
-    let installed = mods::scan(paths)?;
+    let installed = match mods::scan(paths) {
+        Ok(v) => v,
+        Err(e) => {
+            report.mods.failed.push((
+                "the mods folder (could not be read, so no mod was moved or turned off)".into(),
+                e.to_string(),
+            ));
+            Vec::new()
+        }
+    };
     report.mods = mods::update_all(
         http,
         modrinth,
@@ -293,10 +344,6 @@ pub async fn change_version(
         }
     }
 
-    if change.fresh_map {
-        let tag = change.from.as_deref().unwrap_or("old");
-        report.map_moved_to = set_map_aside(paths, &level, tag)?;
-    }
     Ok(report)
 }
 
@@ -405,6 +452,16 @@ mod tests {
             None,
             "no world, nothing to do"
         );
+
+        // restore_map undoes it exactly.
+        std::fs::create_dir_all(p.server.join("world")).unwrap();
+        std::fs::create_dir_all(p.server.join("world_nether")).unwrap();
+        std::fs::write(p.server.join("world_nether/x"), b"n").unwrap();
+        let moved = set_map_aside(&p, "world", "26.3").unwrap().unwrap();
+        assert!(!p.server.join("world_nether").exists());
+        restore_map(&p, "world", &moved).unwrap();
+        assert!(p.server.join("world_nether/x").is_file());
+        assert!(!p.server.join(format!("{moved}_nether")).exists());
         std::fs::remove_dir_all(&root).ok();
     }
 }

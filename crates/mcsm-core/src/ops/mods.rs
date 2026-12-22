@@ -509,9 +509,28 @@ pub async fn update_all(
     loader: &str,
 ) -> UpdateReport {
     let mut report = UpdateReport::default();
-    let mut present = installed_projects(modrinth, installed)
-        .await
-        .unwrap_or_default();
+    // Unknown which projects are installed means dependencies cannot be
+    // checked; installing them blind is what duplicates Fabric API.
+    let wanted = installed
+        .iter()
+        .filter(|m| m.enabled && updates.contains_key(&m.sha512))
+        .count();
+    if wanted == 0 {
+        return report;
+    }
+    // Without knowing which projects are installed, new required dependencies
+    // cannot be checked: installing them blind duplicates Fabric API, skipping
+    // them leaves updated mods without a library. Apply nothing instead.
+    let mut present = match installed_projects(modrinth, installed).await {
+        Ok(p) => p,
+        Err(e) => {
+            report.failed.push((
+                format!("{wanted} update(s), not applied: installed mods could not be identified"),
+                e.to_string(),
+            ));
+            return report;
+        }
+    };
     for old in installed.iter().filter(|m| m.enabled) {
         let Some(new_version) = updates.get(&old.sha512) else {
             continue;

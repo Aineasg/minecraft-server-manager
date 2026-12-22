@@ -40,6 +40,8 @@ const KEEP_CHOICES: [(&str, u64); 6] = [
 
 pub struct BackupsPage {
     ctx: Context,
+    /// The world a running restore is changing.
+    job: Option<String>,
     /// The world whose backups are listed; `None` shows the list of worlds.
     selected: Option<String>,
     entries: Vec<BackupEntry>,
@@ -64,7 +66,8 @@ pub enum BackupsInput {
     Pick(String),
     Back,
     /// A backup made on this page (a world that is not running) finished.
-    DirectBackupDone(Result<Vec<BackupEntry>, String>),
+    /// `(world, archives)`: the world the backup was of.
+    DirectBackupDone(String, Result<Vec<BackupEntry>, String>),
     RequestBackup,
     /// Show the backup folder in the file manager.
     OpenFolder,
@@ -138,6 +141,7 @@ impl Component for BackupsPage {
         let mut model = BackupsPage {
             backup_dir: ctx.backup_dir(),
             ctx,
+            job: None,
             selected: None,
             entries: Vec::new(),
             busy: false,
@@ -180,8 +184,9 @@ impl Component for BackupsPage {
                 self.reload();
                 self.rebuild(&sender);
             }
-            BackupsInput::DirectBackupDone(result) => {
+            BackupsInput::DirectBackupDone(world, result) => {
                 self.busy = false;
+                self.ctx.end_job(&world);
                 self.reload();
                 match result {
                     Ok(entries) => {
@@ -193,9 +198,7 @@ impl Component for BackupsPage {
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         );
-                        if let Some(id) = self.selected.clone() {
-                            let _ = sender.output(BackupsOutput::Created(id, entries));
-                        }
+                        let _ = sender.output(BackupsOutput::Created(world, entries));
                     }
                     Err(e) => self.status = format!("Backup failed: {e}"),
                 }
@@ -222,6 +225,14 @@ impl Component for BackupsPage {
                     let _ = sender.output(BackupsOutput::BackupNowRequested);
                     return;
                 }
+                if self.ctx.world_busy(&inst.id) {
+                    self.busy = false;
+                    self.status = "Wait for the change running on this world to finish.".into();
+                    self.rebuild(&sender);
+                    return;
+                }
+                self.ctx.begin_job(&inst.id);
+                let world = inst.id.clone();
                 self.status = format!("Backing up “{}”…", inst.name);
                 self.rebuild(&sender);
                 let paths = self.ctx.paths_for(&inst);
@@ -236,7 +247,7 @@ impl Component for BackupsPage {
                                 Ok(v) => Ok(v),
                                 Err(e) => Err(e.to_string()),
                             };
-                            let _ = out.send(BackupsInput::DirectBackupDone(r));
+                            let _ = out.send(BackupsInput::DirectBackupDone(world, r));
                         })
                         .drop_on_shutdown()
                 });
@@ -282,11 +293,18 @@ impl Component for BackupsPage {
                     self.rebuild(&sender);
                     return;
                 }
-                self.busy = true;
-                self.status = format!("Restoring {}…", entry.file_name);
                 let Some(inst) = self.selected.as_ref().and_then(|id| self.ctx.instance(id)) else {
                     return;
                 };
+                if self.ctx.world_busy(&inst.id) {
+                    self.status = "Wait for the change running on this world to finish.".into();
+                    self.rebuild(&sender);
+                    return;
+                }
+                self.busy = true;
+                self.ctx.begin_job(&inst.id);
+                self.job = Some(inst.id.clone());
+                self.status = format!("Restoring {}…", entry.file_name);
                 let paths = self.ctx.paths_for(&inst);
                 let flagged = self.ctx.world_running(&inst.id);
                 let is_active = self.ctx.state.borrow().active_instance == inst.id;
@@ -332,6 +350,9 @@ impl Component for BackupsPage {
             }
             BackupsInput::TaskDone(result) => {
                 self.busy = false;
+                if let Some(id) = self.job.take() {
+                    self.ctx.end_job(&id);
+                }
                 self.status = match result {
                     Ok(s) => s,
                     Err(e) => format!("Failed: {e}"),

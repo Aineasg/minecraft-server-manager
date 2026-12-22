@@ -153,6 +153,9 @@ pub enum DashboardOutput {
     /// Cloud page's upload queue and refreshes the Backups list. `automatic`
     /// is true for the auto-backup timer's archives.
     BackupCreated {
+        /// The world the archive is of (the active one; switching waits for
+        /// backups to finish).
+        world: String,
         entry: BackupEntry,
         automatic: bool,
     },
@@ -367,7 +370,15 @@ impl DashboardPage {
                 if id == self.ctx.state.borrow().active_instance {
                     return;
                 }
-                if self.is_active() || self.launching {
+                let current = self.ctx.state.borrow().active_instance.clone();
+                if self.is_active()
+                    || self.launching
+                    || self.ctx.world_busy(&current)
+                    || self.ctx.has_job(&id)
+                {
+                    self.append(
+                        "[manager] Can't switch worlds while one is running or being changed.\n",
+                    );
                     self.fill_worlds();
                     return;
                 }
@@ -384,6 +395,8 @@ impl DashboardPage {
             }
             DashboardInput::ModsUpdated(result) => {
                 if self.control.is_some() || self.orphan {
+                    self.launching = false;
+                    self.user_start = false;
                     return;
                 }
                 match result {
@@ -419,6 +432,15 @@ impl DashboardPage {
                 if self.control.is_some() || self.orphan {
                     return;
                 }
+                let active = self.ctx.state.borrow().active_instance.clone();
+                if self.ctx.has_job(&active) {
+                    self.user_start = false;
+                    self.append(
+                        "[manager] Not starting: a change to this world is still running \
+                         (version change, mod update, backup or restore). Try again when it is done.\n",
+                    );
+                    return;
+                }
                 if !self.ctx.state.borrow().ready_to_launch() {
                     self.append("[manager] Server is not installed or the EULA is not accepted — open Settings.\n");
                     let _ = sender.output(DashboardOutput::OpenSettings);
@@ -444,6 +466,8 @@ impl DashboardPage {
             }
             DashboardInput::JavaChecked(result) => {
                 if self.control.is_some() || self.orphan {
+                    self.launching = false;
+                    self.user_start = false;
                     return;
                 }
                 match result {
@@ -515,6 +539,9 @@ impl DashboardPage {
                 self.restart_count = 0;
                 self.send_control(Control::Stop);
             }
+            DashboardInput::SendCommand(line) if line.contains(['\n', '\r']) => {
+                self.append("[manager] Not sent: type one command per line.\n");
+            }
             DashboardInput::SendCommand(line) => {
                 self.append(&format!("> {line}\n"));
                 if self.refuse_locked_command(&line) {
@@ -583,6 +610,7 @@ impl DashboardPage {
                         self.append(&format!("[manager] {kind}: created {}\n", entry.file_name));
                         let name = entry.file_name.clone();
                         let _ = sender.output(DashboardOutput::BackupCreated {
+                            world: self.ctx.state.borrow().active_instance.clone(),
                             entry,
                             automatic: auto,
                         });
@@ -631,6 +659,7 @@ impl DashboardPage {
                             entry.file_name
                         ));
                         let _ = sender.output(DashboardOutput::BackupCreated {
+                            world: self.ctx.state.borrow().active_instance.clone(),
                             entry,
                             automatic: auto,
                         });
@@ -841,6 +870,7 @@ impl DashboardPage {
     fn publish_running(&self) {
         let busy = self.control.is_some() || self.orphan || self.launching;
         self.ctx.running.set(busy);
+        self.ctx.dashboard_busy.set(self.backup_in_flight);
         self.world_row
             .set_sensitive(!busy && self.world_ids.len() > 1);
     }
@@ -989,6 +1019,17 @@ impl DashboardPage {
             self.append("[manager] A backup is already running — skipping this one.\n");
             return;
         }
+        let active = self.ctx.state.borrow().active_instance.clone();
+        if self.ctx.has_job(&active) {
+            // A restore or version change is rewriting the world right now;
+            // an archive taken mid-way would be broken.
+            self.append("[manager] Backup skipped: this world is being changed right now.\n");
+            let _ = sender.output(DashboardOutput::BackupDone(Err(
+                "this world is being changed right now (restore, version change or mod update)"
+                    .to_string(),
+            )));
+            return;
+        }
         self.backup_in_flight = true;
 
         let level = backup::level_name(&self.ctx.paths());
@@ -1101,7 +1142,11 @@ impl DashboardPage {
                             },
                             maybe_ctl = control_rx.recv(), if control_open => match maybe_ctl {
                                 Some(Control::Console(line)) => {
-                                    let _ = handle.send_command(&line).await;
+                                    if let Err(e) = handle.send_command(&line).await {
+                                        let _ = out.send(ServerEvent::Warning(format!(
+                                            "Not sent: {e}"
+                                        )));
+                                    }
                                 }
                                 Some(Control::Stop) => handle.stop().await,
                                 Some(Control::Backup { level, backup_dir, auto, reply }) => {

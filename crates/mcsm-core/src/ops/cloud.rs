@@ -1276,6 +1276,23 @@ esac
             let write = |path: &Path| {
                 std::fs::write(path, FAKE_RCLONE).unwrap();
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                // A child another test thread forked while the file was open
+                // for writing holds that descriptor until it execs, and until
+                // then running the script fails with ETXTBSY ("Text file
+                // busy"). Wait for those children before any test runs it.
+                for _ in 0..500 {
+                    match std::process::Command::new(path)
+                        .arg("version")
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                    {
+                        Err(e) if e.raw_os_error() == Some(26) => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        _ => break,
+                    }
+                }
             };
             write(&dir.join("rclone"));
             write(&old.join("rclone"));

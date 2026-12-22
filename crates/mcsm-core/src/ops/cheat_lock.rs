@@ -108,9 +108,14 @@ pub fn lock(paths: &Paths, since: &str) -> Result<CheatLock> {
         return Ok(existing);
     }
     let props = read_props(paths)?;
+    // A key not in the file yet runs at the server's default, so that is
+    // what gets frozen; otherwise a later hand edit adding it would stick.
     let frozen = FROZEN_KEYS
         .iter()
-        .filter_map(|k| props.get(k).map(|v| ((*k).to_string(), v.to_string())))
+        .map(|k| {
+            let value = props.get(k).unwrap_or_else(|| server_default(k));
+            ((*k).to_string(), value.to_string())
+        })
         .collect();
     let lock = CheatLock {
         since: since.to_string(),
@@ -124,6 +129,15 @@ pub fn lock(paths: &Paths, since: &str) -> Result<CheatLock> {
 /// the console. Safe to call on every start.
 pub fn enforce(paths: &Paths, lock: &CheatLock) -> Result<Vec<String>> {
     let mut undone = Vec::new();
+    // A record that lacks some frozen key (set before every key was frozen)
+    // freezes it at the server default: what the server ran with then.
+    let mut lock = lock.clone();
+    for key in FROZEN_KEYS {
+        lock.frozen
+            .entry((*key).to_string())
+            .or_insert_with(|| server_default(key).to_string());
+    }
+    let lock = &lock;
 
     // Operators: nobody.
     let ops = paths.server_file("ops.json");
@@ -171,6 +185,21 @@ pub fn enforce(paths: &Paths, lock: &CheatLock) -> Result<Vec<String>> {
     Ok(undone)
 }
 
+/// The vanilla dedicated server's default for each of [`FROZEN_KEYS`].
+fn server_default(key: &str) -> &'static str {
+    match key {
+        "gamemode" => "survival",
+        "difficulty" => "easy",
+        "level-name" => "world",
+        "level-type" => "minecraft:normal",
+        "generator-settings" => "{}",
+        "op-permission-level" => "4",
+        "function-permission-level" => "2",
+        "force-gamemode" | "hardcore" => "false",
+        _ => "",
+    }
+}
+
 fn read_props(paths: &Paths) -> Result<Properties> {
     Ok(Properties::parse(
         &read_to_string_opt(&paths.server_file("server.properties"))?.unwrap_or_default(),
@@ -180,6 +209,10 @@ fn read_props(paths: &Paths) -> Result<Properties> {
 /// Whether a console line may be sent to a locked world's server.
 #[must_use]
 pub fn command_allowed(line: &str) -> bool {
+    // The server runs every line it reads: `say hi\ngive …` is two commands.
+    if line.contains(['\n', '\r']) {
+        return false;
+    }
     let word = line
         .trim()
         .trim_start_matches('/')
@@ -281,6 +314,28 @@ management-server-enabled=true\nmotd=Hi\n";
         std::fs::remove_dir_all(&p.root).ok();
     }
 
+    /// Locking before the first start (no server.properties yet) must still
+    /// freeze every key, or adding one by hand later would stick.
+    #[test]
+    fn keys_missing_at_lock_time_are_frozen_at_the_defaults() {
+        let p = tmp();
+        let lock = lock(&p, "t").unwrap();
+        assert_eq!(lock.frozen.len(), FROZEN_KEYS.len());
+        assert_eq!(lock.frozen["gamemode"], "survival");
+        std::fs::write(
+            p.server_file("server.properties"),
+            "gamemode=creative\nlevel-name=other\n",
+        )
+        .unwrap();
+        enforce(&p, &lock).unwrap();
+        let props = Properties::parse(
+            &std::fs::read_to_string(p.server_file("server.properties")).unwrap(),
+        );
+        assert_eq!(props.get("gamemode"), Some("survival"));
+        assert_eq!(props.get("level-name"), Some("world"));
+        std::fs::remove_dir_all(&p.root).ok();
+    }
+
     #[test]
     fn the_marker_keeps_the_lock_when_state_forgets_it() {
         let p = tmp();
@@ -290,6 +345,19 @@ management-server-enabled=true\nmotd=Hi\n";
         // Locking again keeps the original frozen values.
         std::fs::write(p.server_file("server.properties"), "gamemode=creative\n").unwrap();
         assert_eq!(super::lock(&p, "later").unwrap(), lock);
+
+        // A record missing keys still freezes them, at the defaults.
+        let thin = CheatLock {
+            since: "old".into(),
+            frozen: BTreeMap::new(),
+        };
+        std::fs::write(p.server_file("server.properties"), "gamemode=creative\n").unwrap();
+        enforce(&p, &thin).unwrap();
+        let props = Properties::parse(
+            &std::fs::read_to_string(p.server_file("server.properties")).unwrap(),
+        );
+        assert_eq!(props.get("gamemode"), Some("survival"));
+        assert_eq!(read_marker(&p).unwrap().frozen.len(), FROZEN_KEYS.len());
         std::fs::remove_dir_all(&p.root).ok();
     }
 
@@ -338,6 +406,8 @@ management-server-enabled=true\nmotd=Hi\n";
             "clone 0 0 0 1 1 1 2 2 2",
             "spreadplayers 0 0 1 1 false Me",
             "player Steve spawn",
+            "say hi\ngive Me diamond 64",
+            "say hi\rgive Me diamond 64",
             "",
         ] {
             assert!(!command_allowed(cheat), "{cheat:?}");

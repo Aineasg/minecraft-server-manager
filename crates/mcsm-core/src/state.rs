@@ -148,8 +148,8 @@ impl AppState {
             path: path.to_path_buf(),
             source,
         })?;
-        if state.schema < SCHEMA_VERSION {
-            snapshot_before_migration(path, state.schema)?;
+        if state.schema < SCHEMA_VERSION || state.has_legacy_versions() {
+            snapshot_before_migration(path, state.schema.min(1))?;
         }
         state.migrate();
         Ok(state)
@@ -184,7 +184,9 @@ impl AppState {
         }
 
         // Arms must test `from`, not `self.schema`.
-        if from < 2 {
+        // Also when `schema` is missing (it then defaults to the current
+        // version) but schema-1 keys are present: never drop them unread.
+        if from < 2 || self.has_legacy_versions() {
             // The single server becomes the original instance, in place.
             if !self.instances.iter().any(Instance::is_original) {
                 self.instances.insert(0, Instance::original());
@@ -235,6 +237,12 @@ impl AppState {
         if !self.instances.iter().any(|i| i.id == self.active_instance) {
             self.active_instance = self.instances[0].id.clone();
         }
+    }
+
+    fn has_legacy_versions(&self) -> bool {
+        self.legacy_minecraft_version.is_some()
+            || self.legacy_loader_version.is_some()
+            || self.legacy_installer_version.is_some()
     }
 
     /// The instance the pages show and Start launches.
@@ -566,6 +574,34 @@ cloud_upload_minutes = 1440\nbackup_dir = \"/srv/backups\"\n\n[memory]\ntotal_mi
         assert_eq!(again.active().minecraft_version.as_deref(), Some("26.3"));
         assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), SCHEMA_1);
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// With no configured folder the default is used, with or without a
+    /// Documents directory: either way a world's subfolder appears once.
+    #[test]
+    fn a_world_subfolder_is_never_added_twice() {
+        let base = crate::Paths::with_data_dir("/d");
+        let wiz = base.for_instance(&Instance::new("wizards".into(), "Wizards".into()));
+        let dir = AppState::default().backup_dir(&wiz);
+        let n = dir
+            .components()
+            .filter(|c| c.as_os_str() == "wizards")
+            .count();
+        assert_eq!(n, 1, "{}", dir.display());
+        assert_eq!(base.default_backup_dir(), wiz.default_backup_dir());
+    }
+
+    #[test]
+    fn legacy_keys_without_a_schema_line_are_still_migrated() {
+        let dir = std::env::temp_dir().join(format!("mcsm-noschema-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.toml");
+        std::fs::write(&path, "minecraft_version = \"1.21.4\"\nloader_version = \"0.16.9\"\ninstaller_version = \"1.0.1\"\n").unwrap();
+        let s = AppState::load(&path).unwrap();
+        assert_eq!(s.active().minecraft_version.as_deref(), Some("1.21.4"));
+        assert!(s.active().installed());
+        assert!(dir.join("state.toml.schema-1.bak").is_file());
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -7,6 +7,7 @@
 //! it is handed owned copies of what it needs.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -37,6 +38,11 @@ pub struct Context {
     /// The Dashboard sets this while a server runs or is being launched;
     /// switching, creating from or deleting the running world is refused.
     pub running: Rc<Cell<bool>>,
+    /// The Dashboard is backing up the active world.
+    pub dashboard_busy: Rc<Cell<bool>>,
+    /// Long jobs per world (version change, delete, mod updates, restores…),
+    /// counted so the Dashboard never starts or switches away mid-job.
+    jobs: Rc<RefCell<HashMap<String, usize>>>,
 }
 
 impl Context {
@@ -61,6 +67,8 @@ impl Context {
             base: paths,
             state: Rc::new(RefCell::new(state)),
             running: Rc::new(Cell::new(false)),
+            dashboard_busy: Rc::new(Cell::new(false)),
+            jobs: Rc::new(RefCell::new(HashMap::new())),
         })
     }
 
@@ -104,6 +112,29 @@ impl Context {
             .borrow()
             .resolve_backup_dir(&self.paths_for(instance))
             .path
+    }
+
+    /// A long job on `world` started; pair with [`Self::end_job`].
+    pub fn begin_job(&self, world: &str) {
+        *self.jobs.borrow_mut().entry(world.to_string()).or_default() += 1;
+    }
+
+    pub fn end_job(&self, world: &str) {
+        if let Some(n) = self.jobs.borrow_mut().get_mut(world) {
+            *n = n.saturating_sub(1);
+        }
+    }
+
+    /// A page job is changing `world`'s files right now.
+    pub fn has_job(&self, world: &str) -> bool {
+        self.jobs.borrow().get(world).is_some_and(|n| *n > 0)
+    }
+
+    /// Anything at all is using `world`'s files: its server, a Dashboard
+    /// backup, or a page job. Changes to it must wait.
+    pub fn world_busy(&self, world: &str) -> bool {
+        let active = self.state.borrow().active_instance == world;
+        self.has_job(world) || (active && (self.running.get() || self.dashboard_busy.get()))
     }
 
     /// The manager's data layout, independent of any instance.

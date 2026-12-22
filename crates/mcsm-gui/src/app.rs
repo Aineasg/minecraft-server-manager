@@ -97,6 +97,7 @@ pub enum AppMsg {
     BackupDone(Result<String, String>),
     /// A world or mods archive was just written (manual or automatic).
     BackupCreated {
+        world: String,
         entry: mcsm_core::ops::backup::BackupEntry,
         automatic: bool,
     },
@@ -196,9 +197,15 @@ impl Component for App {
                     DashboardOutput::OpenSettings => AppMsg::ShowPage(SETTINGS_INDEX),
                     DashboardOutput::WorldChosen => AppMsg::WorldSwitched,
                     DashboardOutput::BackupDone(result) => AppMsg::BackupDone(result),
-                    DashboardOutput::BackupCreated { entry, automatic } => {
-                        AppMsg::BackupCreated { entry, automatic }
-                    }
+                    DashboardOutput::BackupCreated {
+                        world,
+                        entry,
+                        automatic,
+                    } => AppMsg::BackupCreated {
+                        world,
+                        entry,
+                        automatic,
+                    },
                 });
         let worlds = WorldsPage::builder().launch(ctx.clone()).forward(
             sender.input_sender(),
@@ -333,10 +340,12 @@ impl Component for App {
             AppMsg::BackupDone(result) => {
                 let _ = self.backups.sender().send(BackupsInput::BackupDone(result));
             }
-            AppMsg::BackupCreated { entry, automatic } => {
+            AppMsg::BackupCreated {
+                world,
+                entry,
+                automatic,
+            } => {
                 let _ = self.backups.sender().send(BackupsInput::Reload);
-                // The Dashboard only ever backs up the world that runs on Start.
-                let world = self.ctx.state.borrow().active_instance.clone();
                 let _ = self.cloud.sender().send(CloudInput::Enqueue {
                     world,
                     entry,

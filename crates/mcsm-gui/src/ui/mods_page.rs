@@ -31,6 +31,8 @@ const CHANNELS: [(Channel, &str); 3] = [
 
 pub struct ModsPage {
     ctx: Context,
+    /// The world a running job (install, update, rollback) is changing.
+    job: Option<String>,
     /// The world whose mods are shown; `None` shows the list of worlds.
     world: Option<String>,
     installed: Vec<InstalledMod>,
@@ -73,10 +75,14 @@ pub enum ModsInput {
     SearchDone(Result<(Vec<SearchHit>, Vec<SearchHit>), String>),
     Install(String),
     CheckUpdates,
-    UpdatesDone(Result<Vec<(String, Version)>, String>),
+    /// `(world, offers)`: the world the check ran for.
+    UpdatesDone(String, Result<Vec<(String, Version)>, String>),
     ApplyUpdate(usize),
     UpdateAll,
-    UpdateAllDone(Result<AutoUpdateOutcome, String>),
+    /// `(world, outcome)`: the world the update ran on.
+    UpdateAllDone(String, Result<AutoUpdateOutcome, String>),
+    /// A line for the status bar that is not the end of a job.
+    Status(String),
     RollBack,
     SetMode(u32),
     SetChannel(u32),
@@ -133,6 +139,7 @@ impl Component for ModsPage {
         let page = adw::PreferencesPage::new();
         let mut model = ModsPage {
             ctx,
+            job: None,
             world: None,
             installed: Vec::new(),
             results: Vec::new(),
@@ -251,10 +258,15 @@ impl Component for ModsPage {
                 self.rebuild(&sender);
             }
             ModsInput::Install(project_id) => {
+                if self.refuse_while_running() {
+                    self.rebuild(&sender);
+                    return;
+                }
                 let Some((mc, _)) = self.versions() else {
                     return;
                 };
                 self.busy = true;
+                self.start_job();
                 self.status = "Resolving dependencies…".to_string();
                 self.rebuild(&sender);
                 let http = self.ctx.http.clone();
@@ -304,6 +316,7 @@ impl Component for ModsPage {
                 let modrinth = self.ctx.modrinth.clone();
                 let installed = self.installed.clone();
                 let policy = self.policy();
+                let world = self.current().id;
                 sender.command(move |out, shutdown| {
                     shutdown
                         .register(async move {
@@ -317,12 +330,17 @@ impl Component for ModsPage {
                             .await
                             .map(|m| m.into_iter().collect())
                             .map_err(|e| e.to_string());
-                            let _ = out.send(ModsInput::UpdatesDone(r));
+                            let _ = out.send(ModsInput::UpdatesDone(world, r));
                         })
                         .drop_on_shutdown()
                 });
             }
-            ModsInput::UpdatesDone(Ok(list)) => {
+            ModsInput::UpdatesDone(world, _) if self.world.as_deref() != Some(world.as_str()) => {
+                // Offers for a world the page no longer shows.
+                self.busy = false;
+                self.rebuild(&sender);
+            }
+            ModsInput::UpdatesDone(_, Ok(list)) => {
                 self.busy = false;
                 self.updates = list.into_iter().collect();
                 self.status = match self.updates.len() {
@@ -331,7 +349,7 @@ impl Component for ModsPage {
                 };
                 self.rebuild(&sender);
             }
-            ModsInput::UpdatesDone(Err(e)) => {
+            ModsInput::UpdatesDone(_, Err(e)) => {
                 self.busy = false;
                 self.status = format!("Update check failed: {e}");
                 self.rebuild(&sender);
@@ -347,6 +365,7 @@ impl Component for ModsPage {
                     return;
                 };
                 self.busy = true;
+                self.start_job();
                 self.status = format!("Updating {}…", old.display_name());
                 self.rebuild(&sender);
                 let http = self.ctx.http.clone();
@@ -371,6 +390,7 @@ impl Component for ModsPage {
                     return;
                 };
                 self.busy = true;
+                let world = self.start_job();
                 self.status = "Backing up mods, then updating…".to_string();
                 self.rebuild(&sender);
                 let http = self.ctx.http.clone();
@@ -392,18 +412,21 @@ impl Component for ModsPage {
                             )
                             .await
                             .map_err(|e| e.to_string());
-                            let _ = out.send(ModsInput::UpdateAllDone(r));
+                            let _ = out.send(ModsInput::UpdateAllDone(world, r));
                         })
                         .drop_on_shutdown()
                 });
             }
-            ModsInput::UpdateAllDone(result) => {
+            ModsInput::UpdateAllDone(world, result) => {
                 self.busy = false;
+                self.finish_job();
                 match result {
                     Ok(outcome) => {
                         self.status = describe_outcome(&outcome);
                         if let Some(archive) = outcome.archive {
-                            self.edit_policy(|p| p.last_rollback = Some(archive.file_name));
+                            self.edit_policy_for(&world, |p| {
+                                p.last_rollback = Some(archive.file_name)
+                            });
                         }
                         self.updates.clear();
                     }
@@ -431,6 +454,7 @@ impl Component for ModsPage {
                     return;
                 };
                 self.busy = true;
+                self.start_job();
                 self.status = format!("Restoring mods from {name}…");
                 self.rebuild(&sender);
                 let paths = self.paths();
@@ -480,6 +504,10 @@ impl Component for ModsPage {
                 self.apply_filter();
             }
             ModsInput::Toggle(idx, enabled) => {
+                if self.refuse_while_running() {
+                    self.rebuild(&sender);
+                    return;
+                }
                 if let Some(m) = self.installed.get(idx) {
                     if let Err(e) = mods::set_enabled(m, enabled) {
                         self.status = format!("Toggle failed: {e}");
@@ -489,6 +517,10 @@ impl Component for ModsPage {
                 self.rebuild(&sender);
             }
             ModsInput::Remove(idx) => {
+                if self.refuse_while_running() {
+                    self.rebuild(&sender);
+                    return;
+                }
                 let Some(m) = self.installed.get(idx).cloned() else {
                     return;
                 };
@@ -508,6 +540,9 @@ impl Component for ModsPage {
                 self.rebuild(&sender);
             }
             ModsInput::UndoRemove => {
+                if self.refuse_while_running() {
+                    return;
+                }
                 if let Some(trashed) = self.last_removed.take() {
                     self.status = match mods::restore_from_trash(&self.paths(), &trashed) {
                         Ok(_) => "Put back.".to_string(),
@@ -522,11 +557,15 @@ impl Component for ModsPage {
                 let _ = std::fs::create_dir_all(&mods_dir);
                 let s = sender.clone();
                 crate::ui::widgets::open_folder(&mods_dir, move |e| {
-                    s.input(ModsInput::TaskDone(Err(e)));
+                    s.input(ModsInput::Status(e));
                 });
+            }
+            ModsInput::Status(line) => {
+                self.status = line;
             }
             ModsInput::TaskDone(result) => {
                 self.busy = false;
+                self.finish_job();
                 self.status = match result {
                     Ok(s) => s,
                     Err(e) => format!("Failed: {e}"),
@@ -571,7 +610,10 @@ impl ModsPage {
     }
 
     fn edit_policy(&self, f: impl FnOnce(&mut ModUpdatePolicy)) {
-        let id = self.current().id;
+        self.edit_policy_for(&self.current().id, f);
+    }
+
+    fn edit_policy_for(&self, id: &str, f: impl FnOnce(&mut ModUpdatePolicy)) {
         if let Some(inst) = self
             .ctx
             .state
@@ -595,10 +637,25 @@ impl ModsPage {
 
     /// Jars are read lazily by a running JVM; swapping them underneath it can
     /// crash the server, and the change only takes effect on restart anyway.
+    /// Mark the shown world as being changed. Returns its id.
+    fn start_job(&mut self) -> String {
+        let id = self.current().id;
+        self.ctx.begin_job(&id);
+        self.job = Some(id.clone());
+        id
+    }
+
+    fn finish_job(&mut self) {
+        if let Some(id) = self.job.take() {
+            self.ctx.end_job(&id);
+        }
+    }
+
     fn refuse_while_running(&mut self) -> bool {
-        if self.ctx.world_running(&self.current().id) {
+        if self.ctx.world_busy(&self.current().id) {
             self.status =
-                "Stop this world's server first — mods only change while it is stopped.".into();
+                "Stop this world's server and wait for any backup or change on it to finish first."
+                    .into();
             true
         } else {
             false

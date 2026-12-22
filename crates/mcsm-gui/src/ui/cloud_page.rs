@@ -89,6 +89,8 @@ pub struct CloudPage {
     cp: CloudPaths,
     /// The world whose MEGA archives are listed; `None` shows the list.
     selected: Option<String>,
+    /// The world a running restore is changing.
+    job: Option<String>,
     view: View,
     account: Option<Account>,
     remote: Vec<RemoteEntry>,
@@ -274,6 +276,7 @@ impl Component for CloudPage {
         let mut model = CloudPage {
             ctx,
             selected: None,
+            job: None,
             cp,
             view: View::SignedOut,
             account: None,
@@ -331,6 +334,7 @@ impl Component for CloudPage {
             }
             CloudInput::DirectBackupDone(world, result) => {
                 self.busy = false;
+                self.ctx.end_job(&world);
                 match result {
                     Ok(entries) if entries.is_empty() => {
                         self.status = "This world has no map or mods to back up yet.".into();
@@ -452,7 +456,12 @@ impl Component for CloudPage {
                     let _ = sender.output(CloudOutput::BackupNowRequested);
                     return;
                 }
+                if self.ctx.world_busy(&inst.id) {
+                    self.status = "Wait for the change running on this world to finish.".into();
+                    return;
+                }
                 self.busy = true;
+                self.ctx.begin_job(&inst.id);
                 self.status = format!("Backing up “{}”…", inst.name);
                 let paths = self.ctx.paths_for(&inst);
                 let dir = self.ctx.backup_dir_for(&inst);
@@ -559,14 +568,21 @@ impl Component for CloudPage {
                     self.rebuild(&sender);
                     return;
                 }
+                let Some(inst) = self.selected.as_ref().and_then(|id| self.ctx.instance(id)) else {
+                    return;
+                };
+                if self.ctx.world_busy(&inst.id) {
+                    self.status = "Wait for the change running on this world to finish.".into();
+                    self.rebuild(&sender);
+                    return;
+                }
                 self.busy = true;
+                self.ctx.begin_job(&inst.id);
+                self.job = Some(inst.id.clone());
                 self.status = format!("Downloading {}…", entry.name);
                 self.rebuild(&sender);
                 let (cancel_tx, cancel_rx) = oneshot::channel();
                 self.cancel = Some(cancel_tx);
-                let Some(inst) = self.selected.as_ref().and_then(|id| self.ctx.instance(id)) else {
-                    return;
-                };
                 let cp = self.cp.clone();
                 let paths = self.ctx.paths_for(&inst);
                 let backup_dir = self.ctx.backup_dir_for(&inst);
@@ -661,6 +677,9 @@ impl Component for CloudPage {
             CloudInput::TaskDone(result) => {
                 self.busy = false;
                 self.cancel = None;
+                if let Some(id) = self.job.take() {
+                    self.ctx.end_job(&id);
+                }
                 match result {
                     Ok(note) => {
                         if note.starts_with("Restored") {

@@ -197,6 +197,11 @@ impl ServerHandle {
 
     /// Send a console command (no trailing newline needed).
     pub async fn send_command(&self, line: &str) -> Result<()> {
+        // One call is one command: an embedded newline would make the server
+        // run a second, unchecked one.
+        if line.contains(['\n', '\r']) {
+            return Err(Error::msg("a console command must be a single line"));
+        }
         let mut guard = self.stdin.lock().await;
         let stdin = guard.as_mut().ok_or(Error::ServerNotRunning)?;
         stdin

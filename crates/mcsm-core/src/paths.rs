@@ -142,9 +142,14 @@ impl Paths {
     /// Documents directory. Used when the user has not set an explicit path.
     #[must_use]
     pub fn default_backup_dir(&self) -> PathBuf {
-        match dirs::document_dir() {
+        self.default_backup_dir_in(dirs::document_dir())
+    }
+
+    fn default_backup_dir_in(&self, documents: Option<PathBuf>) -> PathBuf {
+        match documents {
             Some(docs) => docs.join("Minecraft Server Manager Backups"),
-            None => self.backups.clone(),
+            // The base folder: `backup_dir` adds a world's subfolder itself.
+            None => self.data.join("backups"),
         }
     }
 
@@ -284,6 +289,18 @@ mod tests {
         assert_eq!(walk_up_for_root(&nested, true).unwrap(), tmp);
 
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn the_default_backup_folder_is_never_a_worlds_subfolder() {
+        use crate::instance::Instance;
+        let base = Paths::with_data_dir("/d");
+        let wiz = base.for_instance(&Instance::new("wizards".into(), "Wizards".into()));
+        assert_eq!(wiz.default_backup_dir_in(None), Path::new("/d/backups"));
+        assert_eq!(
+            wiz.default_backup_dir_in(Some("/docs".into())),
+            Path::new("/docs/Minecraft Server Manager Backups")
+        );
     }
 
     #[test]

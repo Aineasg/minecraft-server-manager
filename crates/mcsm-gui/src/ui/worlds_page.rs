@@ -38,6 +38,8 @@ pub struct WorldsPage {
     open: Option<String>,
     /// Two-click delete: the instance id armed by the first click.
     pending_delete: Option<String>,
+    /// The world whose map a running "New world" copy is reading.
+    copy_source: Option<String>,
     form: Form,
     detail: Detail,
     page: adw::PreferencesPage,
@@ -186,6 +188,7 @@ impl Component for WorldsPage {
             meta: None,
             open: None,
             pending_delete: None,
+            copy_source: None,
             form: Form::default(),
             detail: Detail::default(),
             page: page.clone(),
@@ -238,8 +241,11 @@ impl Component for WorldsPage {
                 self.rebuild(&sender);
             }
             WorldsInput::Switch(id) => {
-                if self.ctx.running.get() {
-                    self.status = "Stop the server before switching worlds.".into();
+                let current = self.ctx.state.borrow().active_instance.clone();
+                if self.ctx.world_busy(&current) || self.ctx.has_job(&id) {
+                    self.status =
+                        "Wait until the server is stopped and no backup or change is running."
+                            .into();
                     return;
                 }
                 let name = {
@@ -255,6 +261,7 @@ impl Component for WorldsPage {
             WorldsInput::Delete(id) => self.delete(id, &sender),
             WorldsInput::DeleteDone(id, result) => {
                 self.busy = false;
+                self.ctx.end_job(&id);
                 match result {
                     Ok(note) => {
                         self.ctx.state.borrow_mut().instances.retain(|i| i.id != id);
@@ -299,6 +306,9 @@ impl Component for WorldsPage {
             WorldsInput::Create => self.create(&sender),
             WorldsInput::CreateDone(mut inst, created, result) => {
                 self.busy = false;
+                if let Some(src) = self.copy_source.take() {
+                    self.ctx.end_job(&src);
+                }
                 if created {
                     let name = inst.name.clone();
                     match &result {
@@ -311,7 +321,8 @@ impl Component for WorldsPage {
                             inst.installer_version = None;
                         }
                     }
-                    let switch = !self.ctx.running.get();
+                    let current = self.ctx.state.borrow().active_instance.clone();
+                    let switch = !self.ctx.world_busy(&current);
                     {
                         let mut st = self.ctx.state.borrow_mut();
                         if switch {
@@ -410,7 +421,7 @@ impl Component for WorldsPage {
                 let Some(inst) = self.ctx.instance(&id) else {
                     return;
                 };
-                if self.ctx.world_running(&id) {
+                if self.ctx.world_busy(&id) {
                     self.status = "Stop this world's server first, then turn the lock on.".into();
                     return;
                 }
@@ -440,6 +451,7 @@ impl Component for WorldsPage {
             }
             WorldsInput::ApplyDone(id, preview, installer, result) => {
                 self.busy = false;
+                self.ctx.end_job(&id);
                 match result {
                     Ok(report) => {
                         if let Some(i) = self.ctx.state.borrow_mut().instances.iter_mut().find(|i| i.id == id) {
@@ -533,7 +545,7 @@ impl WorldsPage {
         let Some(inst) = self.ctx.instance(&id) else {
             return;
         };
-        if self.ctx.world_running(&id) {
+        if self.ctx.world_busy(&id) {
             self.status = "Stop this world's server first, then turn the lock on.".into();
             return;
         }
@@ -568,6 +580,10 @@ impl WorldsPage {
         if inst.id == self.ctx.state.borrow().active_instance || inst.is_original() {
             return;
         }
+        if self.ctx.has_job(&id) {
+            self.status = "Wait for the change running on this world to finish.".into();
+            return;
+        }
         if !arm_or_confirm(&mut self.pending_delete, &id) {
             self.status = format!(
                 "Click Delete again to remove “{}”. Its world and mods are backed up first.",
@@ -577,6 +593,7 @@ impl WorldsPage {
             return;
         }
         self.busy = true;
+        self.ctx.begin_job(&inst.id);
         self.status = format!("Backing up “{}” before deleting…", inst.name);
         self.rebuild(sender);
         let base = self.ctx.base_paths().clone();
@@ -611,7 +628,7 @@ impl WorldsPage {
             (Instance::new(id, name), source, template, st.eula_accepted)
         };
         if let Some(src) = &source {
-            if self.form.copy_world && self.ctx.world_running(&src.id) {
+            if self.form.copy_world && self.ctx.world_busy(&src.id) {
                 self.status = "Stop the server before copying its world.".into();
                 return;
             }
@@ -692,6 +709,10 @@ impl WorldsPage {
         let copied_world = self.form.copy_world && source.is_some();
 
         self.busy = true;
+        if let (true, Some(src)) = (self.form.copy_world, &source) {
+            self.ctx.begin_job(&src.id);
+            self.copy_source = Some(src.id.clone());
+        }
         self.status = format!("Creating “{}”…", inst.name);
         self.rebuild(sender);
         let base = self.ctx.base_paths().clone();
@@ -823,7 +844,7 @@ impl WorldsPage {
         let Some(meta) = self.meta.clone() else {
             return;
         };
-        if self.ctx.world_running(&id) {
+        if self.ctx.world_busy(&id) {
             self.status = "Stop this world's server before changing its version.".into();
             return;
         }
@@ -840,6 +861,7 @@ impl WorldsPage {
             backup: true,
         };
         self.busy = true;
+        self.ctx.begin_job(&id);
         self.status = format!("Changing “{}” to Minecraft {}…", inst.name, preview.to);
         self.rebuild(sender);
         let paths = self.ctx.paths_for(&inst);
