@@ -19,7 +19,7 @@ difficult configs. No more waiting 30 seconds for a modded world to load.
 **You've found it.**
 
 <div align="center">
-  <img src="docs/screenshots/dashboard.png" alt="The dashboard — start/stop/restart, a live memory meter for the whole process tree, and the server console with a command box" width="900">
+  <img src="docs/screenshots/worlds.png" alt="The Worlds page: several worlds side by side, each with its own Minecraft version, mods and settings" width="900">
 </div>
 
 ## ⚡ Why Rust?
@@ -117,6 +117,20 @@ Just want to try it without installing anything? `cargo run --release -p mcsm-gu
 
 ## 🆕 What's new
 
+- **🌍 Many worlds, one app.** Each world has its own Minecraft version, mods,
+  settings, player lists and backups. Start one empty or as a copy of another. An
+  existing server simply becomes "Main world".
+- **🔀 Change a world's Minecraft version.** You see first what happens to each
+  mod. Everything is backed up, and mods without a build for that version are
+  turned off, not deleted. Going to an older version keeps the old map.
+- **🚫 No-cheat lock.** A one-way switch per world that removes operators and
+  freezes the rules.
+- **⬆️ Safer mod updates.** Automatic if you want them, stable releases only by
+  default, with pinning, a dependency check first and one-click rollback.
+- **⏳ One job at a time per world.** Pages wait while a world is being backed up,
+  restored or updated.
+- **🗑️ The Files page is gone.** The folder button at the top opens the files in
+  your file manager.
 - **☁️ MEGA cloud backups.** A new **Cloud** page signs in to your mega.nz account
   (2FA supported) through rclone.
   - Every world and mods backup is uploaded automatically, either after each
@@ -132,8 +146,7 @@ Just want to try it without installing anything? `cargo run --release -p mcsm-gu
 - **🔒 Security and reliability.**
   - Dependencies updated (zip 9, tokio, rustls), clearing 8 RustSec advisories.
     CI now runs `cargo audit`.
-  - The MEGA session is better protected: it never appears in the Files page,
-    its config is written atomically (never through a symlink), and a sign-in
+  - The MEGA session is better protected: its config is written atomically (never through a symlink), and a sign-in
     interrupted by a crash never leaves your password behind.
   - `url` and `rustix` updated for two newer RustSec advisories.
   - Backups, mods, install and cloud handle untrusted input more strictly.
@@ -152,18 +165,20 @@ Just want to try it without installing anything? `cargo run --release -p mcsm-gu
 
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/mods.png" alt="Mods page"><br><sub><b>Mods</b> — search Modrinth, toggle without deleting, bulk update check</sub></td>
+<td width="50%"><img src="docs/screenshots/dashboard.png" alt="Dashboard"><br><sub><b>Dashboard</b> — pick a world, start it, use its console</sub></td>
+<td width="50%"><img src="docs/screenshots/mods.png" alt="Mods page"><br><sub><b>Mods</b> — per world, with updates and one-click rollback</sub></td>
+</tr>
+<tr>
 <td width="50%"><img src="docs/screenshots/properties.png" alt="Properties page"><br><sub><b>Properties</b> — a typed <code>server.properties</code> form plus level.dat toggles</sub></td>
+<td width="50%"><img src="docs/screenshots/player-access.png" alt="Player access page"><br><sub><b>Player access</b> — ops, whitelist and bans, applied live</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/player-access.png" alt="Player access page"><br><sub><b>Player access</b> — ops, whitelist and bans, applied live</sub></td>
-<td><img src="docs/screenshots/backups.png" alt="Backups page"><br><sub><b>Backups</b> — scheduled snapshots with retention, one-click restore</sub></td>
-</tr>
-<tr>
-<td><img src="docs/screenshots/settings.png" alt="Settings page"><br><sub><b>Settings</b> — the memory ceiling, GC flags, Java, EULA</sub></td>
-<td><img src="docs/screenshots/settings-about.png" alt="Settings, continued"><br><sub><b>Settings</b> — Java path, EULA, backup folder, licence</sub></td>
+<td width="50%"><img src="docs/screenshots/backups.png" alt="Backups page"><br><sub><b>Backups</b> — scheduled snapshots with retention, one-click restore</sub></td>
+<td width="50%"><img src="docs/screenshots/settings.png" alt="Settings page"><br><sub><b>Settings</b> — shared by every world: memory ceiling, Java, EULA</sub></td>
 </tr>
 </table>
+
+<sub>The worlds, mods and players in these pictures are examples.</sub>
 
 ## 📁 Where your stuff lives
 
@@ -176,8 +191,9 @@ Everything sits in **one folder**:
 ```
 <root>/
 ├── state.toml            your settings (plain text, editable by hand)
-├── server/               jars, world, mods/, config/, ops.json, whitelist.json, …
+├── server/               "Main world": jars, world, mods/, config/, ops.json, …
 │   └── logs/             the server's own logs, written by Java
+├── instances/<world>/    every other world, laid out the same way
 ├── cache/                downloaded jars, reused across reinstalls
 ├── cloud/                rclone config (MEGA session only, 0600), cache, mods fingerprint
 └── logs/                 reserved for an app log; nothing writes here yet
